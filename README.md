@@ -9,9 +9,10 @@ the page as a card beside it. There is no toolbar, no start page, no sidebar of
 suggestions, no account to sign into, nothing that wants your attention. You
 type an address or a few words in one field and you are on the page.
 
-It uses **CEF**, the Chromium Embedded Framework, and carries its own copy of
-it. Nothing has to be installed on the PC first: the app and its engine ship
-together in one folder.
+It uses **WebView2**, the Chromium engine Windows already carries, so the whole
+app is one small exe and Microsoft keeps the engine patched. Windows 11 has
+WebView2 built in; on an older Windows 10 that lacks it, Search offers the
+download page.
 
 ## What it does
 
@@ -32,16 +33,15 @@ together in one folder.
 
 ## Building
 
-Needs Rust (rustup, MSVC host), CMake, and Visual Studio 2022 Build Tools with
-the C++ workload. Then:
+Needs Rust (rustup, MSVC host) and Visual Studio 2022 Build Tools with the C++
+workload, for the linker. Then:
 
 ```bat
 cd Windows
 build.bat
 ```
 
-Cargo downloads CEF on first use, and `build.bat` stages `build\Search.exe`
-with the CEF files beside it. Ship the whole `build` folder. See
+It writes `build\Search.exe`, about 460 KB, which is the whole app. See
 [Windows/README.md](Windows/README.md) for what it does, the shortcuts, and how
 the sources are laid out.
 

@@ -2,30 +2,46 @@
 
 A small, fast, quiet web browser: a column of tabs down the left, the page as a
 card beside it, and one field for an address or a few words. It is Rust with
-Win32 and GDI+ for the app, and its own bundled CEF (Chromium Embedded
-Framework) for pages — no browser, runtime, or installer has to be present on
-the PC.
+Win32 and GDI+ for the app, and WebView2 — the Chromium engine Windows already
+carries — for pages. The whole app is one exe of about 460 KB.
 
 ## Build
 
-Needs:
-
-- Rust through rustup, with the MSVC host (`x86_64-pc-windows-msvc`).
-- CMake, and Visual Studio 2022 Build Tools with the C++ workload: the `cef`
-  crate builds CEF's C++ wrapper library with them.
+Needs Rust through rustup, with the MSVC host (`x86_64-pc-windows-msvc`), and
+Visual Studio 2022 Build Tools with the C++ workload for the linker.
 
 ```bat
 cd Windows
 build.bat
 ```
 
-Cargo downloads CEF 158 once, into its own output folder, and builds
-`Search.exe`. `build.bat` then stages `build\`: `Search.exe`, `libcef.dll` and
-the files CEF needs beside it, and the en-US locale (Chromium falls back to it
-for every other language). Ship the whole folder, about 340 MB, almost all of
-it `libcef.dll`. The same exe is CEF's helper processes, so there is one
-binary of the app's own. It is a windowed app: no console opens with it. A
-second launch hands its link to the first window instead of opening another.
+It writes `build\Search.exe`, the whole app: the WebView2 loader is linked into
+it, so there is no DLL beside it. It is a windowed app: no console opens with
+it. A second launch hands its link to the first window instead of opening
+another.
+
+Pages run in the WebView2 runtime that comes with Windows 11, and with Edge on
+Windows 10. On a PC without it, Search says so and offers the download page.
+Microsoft updates the runtime itself, so browser fixes arrive without a new
+Search build.
+
+## Light by design
+
+- **One browser process for every window.** All tabs share one WebView2
+  environment, and its profile lives in `%LOCALAPPDATA%\Search\WebView2`.
+- **Tabs you are not looking at sleep.** A restored tab has no page at all
+  until it is picked. A tab you leave is hidden, asked to give memory back, and
+  suspended, so its timers stop until you come back. A tab playing sound turns
+  the suspend down and plays on.
+- **Shield stays out of the traffic.** WebView2 hands the app only the requests
+  to Shield's own hosts; every other request stays inside the browser.
+- **No Edge extras.** SmartScreen, which would send every address to
+  Microsoft, Edge's splash screen, its hub apps, password saving and form
+  autofill are off.
+
+With Wikipedia, GitHub and BBC News open, each tab visited once, the
+WebView2 build used 434 MB working set and 0.7 s of CPU over 20 idle seconds.
+The CEF build it replaced used 934 MB and 2.3 s on the same PC.
 
 ## What it does
 
@@ -67,7 +83,7 @@ second launch hands its link to the first window instead of opening another.
 
 | Part | Where |
 | --- | --- |
-| The entry point: CEF's helper processes, one instance, the loop | `src/main.rs` |
+| The entry point: one instance, the loop | `src/main.rs` |
 | Colours, metrics, fonts, drawing helpers (GDI+) | `src/theme.rs` |
 | What a typed address means | `src/address.rs` |
 | The search engines and the settings | `src/app.rs` |
@@ -75,7 +91,7 @@ second launch hands its link to the first window instead of opening another.
 | The app's own pages | `src/internal.rs` |
 | Shield's hosts, selectors and YouTube scripts | `src/shield.rs` |
 | The window: tabs, the field, layout, drawing, the pointer and the keys | `src/window.rs` |
-| CEF: settings, the message pump, `search://`, the handlers | `src/engine.rs` |
+| WebView2: the environment, `search://`, Shield's hook, the events | `src/engine.rs` |
 | The folder, the files, the settings | `src/store.rs` |
 | UTF-16 strings for Win32 | `src/wide.rs` |
 | The icon, version and manifest | `res/` |
@@ -83,8 +99,8 @@ second launch hands its link to the first window instead of opening another.
 
 ## Two things Windows makes different
 
-- **The address field steps the page down.** CEF's page is a child window
-  that Windows composites above everything the app window paints, so while the
+- **The address field steps the page down.** WebView2's page is a child
+  window that Windows composites above everything the app window paints, so while the
   field is up, the page is laid out below it and comes back when the field
   closes. The field and its
   suggestions are drawn by the window itself.
@@ -103,7 +119,7 @@ bookmarks bar, reader mode, split view and extensions.
 
 ```
 Windows/
-  Cargo.toml         the crate: cef, windows-sys, serde
+  Cargo.toml         the crate: webview2-com, windows-sys, serde
   build.rs           embeds res/Search.rc
   build.bat          cargo build, then stage build\
   make-icon.py       draw res/search.ico from the logomark's path
@@ -112,7 +128,7 @@ Windows/
   src/address.rs     what a typed address means
   src/app.rs         the engines and the settings
   src/data.rs        history, bookmarks, the session, closed tabs
-  src/engine.rs      CEF
+  src/engine.rs      WebView2
   src/internal.rs    the app's own pages
   src/shield.rs      the block lists, the slots, the YouTube scripts
   src/store.rs       the folder, the files, the settings

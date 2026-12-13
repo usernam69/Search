@@ -1,12 +1,11 @@
 //! The ad blocker. No settings, no counter, no shield icon going green — it is
 //! simply true that the page is lighter.
 //!
-//! It is enforced at the network level, before anything is rendered: CEF's
-//! resource-request hook cancels a request before it leaves the browser, and a
-//! stylesheet goes into each page so the empty boxes an ad leaves never draw.
-//!
-//! The state is read from CEF's IO thread as well as the UI thread, so it
-//! lives behind a lock.
+//! It is enforced at the network level, before anything is rendered: WebView2
+//! hands the app only the requests to the hosts listed here, and the ones from
+//! another site's page are answered with 403 before they leave the browser.
+//! A script that runs as each document is created hides the empty boxes an ad
+//! leaves, and takes YouTube's ad schedule out of its player's data.
 
 use std::collections::BTreeSet;
 use std::sync::{Mutex, OnceLock};
@@ -52,11 +51,6 @@ const SLOTS_BY_SITE: &[(&str, &str)] = &[
     ("cnn.com", ".ad-slot-header__wrapper"),
 ];
 
-const YOUTUBE: &[&str] = &[
-    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
-    "youtube-nocookie.com", "www.youtube-nocookie.com",
-];
-
 struct State {
     enabled: bool,
     /// Sites it is off for — the ones it broke.
@@ -87,6 +81,7 @@ pub fn enabled() -> bool {
 pub fn set_enabled(on: bool) {
     lock().enabled = on;
     store::set_bool("shield.on", on);
+    crate::engine::shield_changed();
 }
 
 pub fn paused_on(host: &str) -> bool {
@@ -111,6 +106,7 @@ pub fn pause(host: &str, off: bool) {
         s.paused.iter().map(|h| format!("{h}\n")).collect::<String>()
     };
     store::write_text("shield-paused.json", &text);
+    crate::engine::shield_changed();
 }
 
 /// Whether `host` is `domain` or a subdomain of it. An ad network's own CDN
@@ -148,31 +144,52 @@ pub fn should_block(url: &str, page_host: &str) -> bool {
     UNWANTED.iter().any(|domain| under(&host, domain))
 }
 
-pub fn is_youtube(host: &str) -> bool {
-    YOUTUBE.contains(&host)
+/// The URL patterns WebView2 should hand the app: the unwanted hosts and
+/// their subdomains, and nothing else, so every other request stays inside
+/// the browser instead of crossing to the app and back.
+pub fn request_filters() -> Vec<String> {
+    UNWANTED.iter().flat_map(|d| [format!("*://{d}/*"), format!("*://*.{d}/*")]).collect()
 }
 
-/// The stylesheet that hides the slots, for a page on `page_host`.
-pub fn style_for(page_host: &str) -> String {
-    if !active_for(page_host) {
+/// The script every top-level document gets before its own scripts run: the
+/// slots hidden, and on YouTube the ad schedule taken out of the player's
+/// data. Empty while Shield is off. It is made again when Shield changes,
+/// since which sites it is paused for is written into it.
+pub fn document_script() -> String {
+    let (enabled, paused) = {
+        let s = lock();
+        (s.enabled, s.paused.iter().cloned().collect::<Vec<_>>())
+    };
+    if !enabled {
         return String::new();
     }
-    let mut css = format!("{SLOTS} {{ display: none !important; }}\n");
-    for (site, selector) in SLOTS_BY_SITE {
-        if under(page_host, site) {
-            css.push_str(&format!("{selector} {{ display: none !important; }}\n"));
-        }
-    }
-    css
-}
-
-/// YouTube's own ads, taken out of the player's data before it reads it. Only
-/// on YouTube's hosts, and only while Shield is on and not paused there.
-pub fn youtube_script(page_host: &str) -> String {
-    if !active_for(page_host) || !is_youtube(page_host) {
-        return String::new();
-    }
-    format!("{YOUTUBE_PAGE}\n{YOUTUBE_SKIPPER}")
+    let paused = serde_json::to_string(&paused).unwrap_or_else(|_| "[]".into());
+    let sites = serde_json::to_string(SLOTS_BY_SITE).unwrap_or_else(|_| "[]".into());
+    let slots = serde_json::to_string(SLOTS).unwrap_or_default();
+    format!(
+        r#"(function () {{
+  if (window.top !== window) return;
+  var h = location.hostname.toLowerCase();
+  if (!h || {paused}.indexOf(h) >= 0) return;
+  window.__searchShield = true;
+  function under(x, d) {{ return x === d || (x.length > d.length && x.slice(-d.length - 1) === '.' + d); }}
+  var css = {slots} + ' {{ display: none !important; }}\n';
+  {sites}.forEach(function (p) {{ if (under(h, p[0])) css += p[1] + ' {{ display: none !important; }}\n'; }});
+  function put() {{
+    var s = document.createElement('style');
+    s.id = 'search-shield-style';
+    s.textContent = css;
+    (document.head || document.documentElement).appendChild(s);
+  }}
+  if (document.documentElement) put();
+  else new MutationObserver(function (m, o) {{ if (document.documentElement) {{ o.disconnect(); put(); }} }})
+    .observe(document, {{ childList: true }});
+}})();
+if (window.__searchShield) {{
+{YOUTUBE_PAGE}
+{YOUTUBE_SKIPPER}
+}}"#
+    )
 }
 
 /// YouTube announces its ads in the player's own data, so the ad schedule is

@@ -2,7 +2,7 @@
 build/
 Windows/build/
 
-# Cargo's output, CEF's download included.
+# Cargo's output.
 Windows/target/
 
 # Python's bytecode cache, left by `Windows/make-icon.py`.

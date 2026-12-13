@@ -11,9 +11,9 @@ name = "Search"
 path = "src/main.rs"
 
 [dependencies]
-# CEF 158, the same major the C++ port pinned. No sandbox: the app is its own
-# helper process, as before.
-cef = { version = "158.1", default-features = false }
+# WebView2, the engine Windows already carries: the app ships no engine.
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

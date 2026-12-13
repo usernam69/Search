@@ -39,11 +39,6 @@ fn link_from_args() -> Option<String> {
 }
 
 fn main() {
-    // A CEF helper process (renderer, GPU…) is this same exe, and leaves here.
-    if let Some(code) = engine::pre_main() {
-        std::process::exit(code);
-    }
-
     let link = link_from_args();
 
     // One app: a second launch hands its link to the first and brings it up.
@@ -74,9 +69,20 @@ fn main() {
     }
 
     if !engine::initialize() {
-        let text = wide("Search could not start its browser engine. The app's files may be incomplete; reinstalling it should help.");
+        // Windows 11 has WebView2; an old Windows 10 may not yet.
+        let text = wide(
+            "Search needs the Microsoft Edge WebView2 Runtime, which this PC does not have.\n\n\
+             Open the download page now?",
+        );
         let caption = wide("Search");
-        unsafe { MessageBoxW(null_mut(), text.as_ptr(), caption.as_ptr(), MB_OK | MB_ICONERROR) };
+        let answer = unsafe { MessageBoxW(null_mut(), text.as_ptr(), caption.as_ptr(), MB_YESNO | MB_ICONERROR) };
+        if answer == IDYES {
+            let verb = wide("open");
+            let page = wide("https://developer.microsoft.com/microsoft-edge/webview2/");
+            unsafe {
+                windows_sys::Win32::UI::Shell::ShellExecuteW(null_mut(), verb.as_ptr(), page.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+            }
+        }
         std::process::exit(1);
     }
     theme::startup();
@@ -96,13 +102,11 @@ fn main() {
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-            engine::pump();
             window::reap();
         }
     }
-    let code = engine::exit_code();
     if !mutex.is_null() {
         unsafe { CloseHandle(mutex) };
     }
-    std::process::exit(code);
+    std::process::exit(0);
 }

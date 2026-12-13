@@ -7,7 +7,7 @@
 //! system's minimise, maximise and close are drawn at the top right where
 //! Windows puts them, faint until the pointer comes near.
 //!
-//! The page is CEF's child window, which Windows composites above everything
+//! The page is WebView2's child window, which Windows composites above everything
 //! the window paints. So while the field is up the page steps down below it,
 //! and comes back up when the field goes.
 
@@ -727,7 +727,7 @@ impl BrowserWindow {
         if engine::create(id, self.hwnd, &url, &host, tab.muted) {
             self.attach(id);
         } else if engine::ready() {
-            store::log(&format!("CEF could not make a page for {url}"));
+            store::log(&format!("WebView2 could not make a page for {url}"));
             if let Some(t) = self.tab_mut(id) {
                 t.crashed = true;
             }
@@ -1148,6 +1148,12 @@ impl BrowserWindow {
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_MOVE => {
+                if let Some(t) = self.active_tab() {
+                    engine::parent_moved(t.id);
+                }
+                0
+            }
             WM_SIZE => {
                 if w as u32 != SIZE_MINIMIZED {
                     self.width = lo(l);
@@ -1304,7 +1310,7 @@ impl BrowserWindow {
                     KillTimer(hwnd, SESSION_TIMER);
                     KillTimer(hwnd, CARET_TIMER);
                 }
-                // The last window gone: CEF closes its browsers, then the app.
+                // The last window gone: the pages close, then the app.
                 let others = live().into_iter().filter(|&x| unsafe { (*x).hwnd } != hwnd).count();
                 if others == 0 && !QUITTING.with(|q| q.get()) {
                     engine::shutdown();
