@@ -1,34 +1,31 @@
 # Search for Windows
 
 A small, fast, quiet web browser: a column of tabs down the left, the page as a
-card beside it, and one field for an address or a few words. It is C++20 with
-Win32 and GDI+ for the app, and its own bundled WebView2 runtime for pages — no
-browser, runtime, or installer has to be present on the PC.
+card beside it, and one field for an address or a few words. It is Rust with
+Win32 and GDI+ for the app, and its own bundled CEF (Chromium Embedded
+Framework) for pages — no browser, runtime, or installer has to be present on
+the PC.
 
 ## Build
 
 Needs:
 
-- Visual Studio 2022 Build Tools with the C++ workload (MSVC 14.4x, Windows
-  SDK 10.0.26100 or newer).
-- PowerShell, which `build.bat` uses to fetch the WebView2 SDK and runtime.
-  The fixed-version runtime is a ~418 MB download that expands to ~945 MB, and
-  is fetched only once.
+- Rust through rustup, with the MSVC host (`x86_64-pc-windows-msvc`).
+- CMake, and Visual Studio 2022 Build Tools with the C++ workload: the `cef`
+  crate builds CEF's C++ wrapper library with them.
 
 ```bat
 cd Windows
 build.bat
 ```
 
-It downloads the WebView2 SDK into `build\webview2` and the fixed-version
-runtime into `build\runtime` on first use, compiles the fourteen sources in
-`src`, and writes `build\Search.exe`. Ship `Search.exe` together with the whole
-`runtime` folder; the app finds it beside itself and does not look at the
-machine's Edge or WebView2 install. A second launch brings the first window
-forward instead of opening a second one.
-
-The runtime is fixed, so it does not update itself. A new Search build carries
-a new runtime; ship that folder with the update to pick up browser fixes.
+Cargo downloads CEF 158 once, into its own output folder, and builds
+`Search.exe`. `build.bat` then stages `build\`: `Search.exe`, `libcef.dll` and
+the files CEF needs beside it, and the en-US locale (Chromium falls back to it
+for every other language). Ship the whole folder, about 340 MB, almost all of
+it `libcef.dll`. The same exe is CEF's helper processes, so there is one
+binary of the app's own. It is a windowed app: no console opens with it. A
+second launch hands its link to the first window instead of opening another.
 
 ## What it does
 
@@ -70,30 +67,26 @@ a new runtime; ship that folder with the update to pick up browser fixes.
 
 | Part | Where |
 | --- | --- |
-| Colours, metrics, fonts, drawing helpers | `src/Theme.*` |
-| What a typed address means | `src/Address.*` |
-| The search engines and the app's windows | `src/App.*` |
-| History, bookmarks, the session, closed tabs | `src/Data.*` |
-| The app's own pages | `src/Internal.*` |
-| Shield's hosts, selectors and YouTube scripts | `src/Shield.*` |
-| Layout and drawing | `src/Paint.cpp` |
-| The pointer and the keys | `src/Input.cpp` |
-| Tabs and their web views | `src/Tabs.cpp`, `src/Tab.h` |
-| The window and its messages | `src/Window.*` |
-| The WebView2 environment | `src/WebView.*` |
-| The folder, the files, the settings | `src/Store.*` |
-| A small JSON reader and writer | `src/Json.*` |
-| The entry point, the theme, the title | `src/Main.cpp` |
-| The WRL handler the callbacks are made with | `src/Com.h` |
+| The entry point: CEF's helper processes, one instance, the loop | `src/main.rs` |
+| Colours, metrics, fonts, drawing helpers (GDI+) | `src/theme.rs` |
+| What a typed address means | `src/address.rs` |
+| The search engines and the settings | `src/app.rs` |
+| History, bookmarks, the session, closed tabs | `src/data.rs` |
+| The app's own pages | `src/internal.rs` |
+| Shield's hosts, selectors and YouTube scripts | `src/shield.rs` |
+| The window: tabs, the field, layout, drawing, the pointer and the keys | `src/window.rs` |
+| CEF: settings, the message pump, `search://`, the handlers | `src/engine.rs` |
+| The folder, the files, the settings | `src/store.rs` |
+| UTF-16 strings for Win32 | `src/wide.rs` |
+| The icon, version and manifest | `res/` |
 | The icon, drawn from the logomark's own path | `make-icon.py` |
 
 ## Two things Windows makes different
 
-- **The address field steps the page down.** WebView2 draws with
-  DirectComposition, which Windows composites above everything a window paints:
-  a region cut out of the page's window, a layered window over it, and a
-  topmost popup all fail to cover it. So while the field is up, the page is
-  laid out below it and comes back when the field closes. The field and its
+- **The address field steps the page down.** CEF's page is a child window
+  that Windows composites above everything the app window paints, so while the
+  field is up, the page is laid out below it and comes back when the field
+  closes. The field and its
   suggestions are drawn by the window itself.
 - **No caption.** `WM_NCCALCSIZE` takes the title bar away, the band the app
   paints is the drag area, and minimise, maximise and close are drawn at the
@@ -110,24 +103,20 @@ bookmarks bar, reader mode, split view and extensions.
 
 ```
 Windows/
-  build.bat          fetch WebView2 SDK + runtime, compile, link
-  build\runtime\     the bundled WebView2 runtime, shipped with Search.exe
-  make-icon.py       draw src/search.ico from the logomark's path
-  src/Address.*      what a typed address means
-  src/App.*          the engines, the settings, the app's windows
-  src/Com.h          the WRL handler the callbacks are made with
-  src/Data.*         history, bookmarks, the session, closed tabs
-  src/Input.cpp      the pointer and the keys
-  src/Internal.*     the app's own pages
-  src/Json.*         a small JSON reader and writer
-  src/Main.cpp       the entry point, the theme, the title, the app's actions
-  src/Paint.cpp      layout and drawing
-  src/Shield.*       the block lists, the slots, the YouTube scripts
-  src/Store.*        the folder, the files, the settings
-  src/Tab.h          a tab and what it shows
-  src/Tabs.cpp       tabs and their web views
-  src/Theme.*        colours, metrics, fonts, drawing helpers
-  src/WebView.*      the WebView2 environment
-  src/Window.*       the window and its messages
-  src/Search.manifest, Search.rc
+  Cargo.toml         the crate: cef, windows-sys, serde
+  build.rs           embeds res/Search.rc
+  build.bat          cargo build, then stage build\
+  make-icon.py       draw res/search.ico from the logomark's path
+  res/               search.ico, Search.rc, Search.manifest
+  src/main.rs        the entry point and the message loop
+  src/address.rs     what a typed address means
+  src/app.rs         the engines and the settings
+  src/data.rs        history, bookmarks, the session, closed tabs
+  src/engine.rs      CEF
+  src/internal.rs    the app's own pages
+  src/shield.rs      the block lists, the slots, the YouTube scripts
+  src/store.rs       the folder, the files, the settings
+  src/theme.rs       colours, metrics, fonts, drawing helpers
+  src/wide.rs        UTF-16 strings
+  src/window.rs      the window, its tabs and its messages
 ```

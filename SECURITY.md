@@ -31,7 +31,7 @@ spelling out the attack, is fine.
 Anything that lets a web page, an extension, another app or someone on the
 network do more than they should: read files, passwords, cookies or
 history, get around a permission, open another app without asking, or
-change the app itself. Search's own files, settings and bundled WebView2
+change the app itself. Search's own files, settings and bundled CEF
 runtime are all in scope.
 
 A site that doesn't work, or one that behaves differently from Chrome, is a bug
