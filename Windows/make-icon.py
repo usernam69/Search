@@ -5,7 +5,7 @@
 # A Windows .ico holds several sizes in one file, so each is drawn at its own
 # size: the pill and the S it has cut out of it, on its plate.
 #
-#   python make-icon.py            writes src/search.ico
+#   python make-icon.py            writes res/search.ico
 
 from PIL import Image, ImageDraw
 import os, re
@@ -132,7 +132,7 @@ def draw(size):
 
 if __name__ == "__main__":
     here = os.path.dirname(os.path.abspath(__file__))
-    out = os.path.join(here, "src", "search.ico")
+    out = os.path.join(here, "res", "search.ico")
     sizes = [16, 24, 32, 48, 64, 128, 256]
     imgs = [draw(n) for n in sizes]
     imgs[-1].save(out, format="ICO", sizes=[(n, n) for n in sizes], append_images=imgs[:-1])

@@ -1,7 +1,9 @@
-# What the build makes: the compiler's own output, and the WebView2 SDK
-# `Windows/build.bat` fetches on first use.
+# What the build makes: the staged app folder `Windows/build.bat` fills.
 build/
 Windows/build/
+
+# Cargo's output.
+Windows/target/
 
 # Python's bytecode cache, left by `Windows/make-icon.py`.
 __pycache__/
