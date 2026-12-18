@@ -16,7 +16,8 @@ use std::collections::HashSet;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -67,6 +68,8 @@ pub struct Tab {
     /// Restored, not yet woken: no browser yet.
     pub asleep: bool,
     pub crashed: bool,
+    /// The site's icon, once the page has said what it is.
+    pub icon: Option<std::rc::Rc<theme::Icon>>,
 }
 
 impl Tab {
@@ -240,6 +243,8 @@ enum Hot {
     Minimise,
     Maximise,
     Close,
+    Home,
+    Marks,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -264,6 +269,8 @@ struct Layout {
     column: Rect,
     page: Rect,
     field: Rect,
+    /// The page's address in the column, when it is always shown.
+    address: Rect,
     new_tab: Rect,
     pins: Vec<Rect>,
     rows: Vec<Rect>,
@@ -271,6 +278,8 @@ struct Layout {
     doors: Vec<Rect>,
     /// Minimise, maximise, close.
     caption: Vec<Rect>,
+    /// Home and bookmarks, at the foot of the column.
+    foot: Vec<Rect>,
 }
 
 #[derive(Default)]
@@ -294,10 +303,14 @@ pub struct BrowserWindow {
     caret_on: bool,
     field_scroll: f64,
     suggestions: Vec<Suggestion>,
+    /// Read from disk when the field comes up, not on every keystroke.
+    kept: Vec<Bookmark>,
     picked: Option<usize>,
 
     hot: Hot,
     hot_index: Option<usize>,
+    /// The pointer is over the hot row's close button.
+    hot_close: bool,
     tracking: bool,
     closing: bool,
 }
@@ -458,7 +471,10 @@ impl BrowserWindow {
             }
         }
         if self.tabs.is_empty() {
-            self.add_internal_page("newtab", false);
+            // The very first window of a new copy says hello, once.
+            let first = !store::setting_bool("welcome.shown", false);
+            store::set_bool("welcome.shown", true);
+            self.add_internal_page(if first { "welcome" } else { "newtab" }, false);
         }
         let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         unsafe { GetClientRect(hwnd, &mut client) };
@@ -555,6 +571,14 @@ impl BrowserWindow {
             // The window's own border, the same tone as the frame beside it.
             let border = t.palette.frame.colorref();
             DwmSetWindowAttribute(self.hwnd, 34, (&border as *const u32).cast(), 4);
+            // Glass: Windows' acrylic behind the whole window, showing where
+            // the column and the frame are painted see-through.
+            let glass = app::glass();
+            let backdrop: i32 = if glass { 3 } else { 1 }; // DWMSBT_TRANSIENTWINDOW, DWMSBT_NONE
+            DwmSetWindowAttribute(self.hwnd, 38, (&backdrop as *const i32).cast(), 4);
+            let m = if glass { -1 } else { 0 };
+            let margins = MARGINS { cxLeftWidth: m, cxRightWidth: m, cyTopHeight: m, cyBottomHeight: m };
+            DwmExtendFrameIntoClientArea(self.hwnd, &margins);
         }
         self.redraw();
     }
@@ -755,8 +779,7 @@ impl BrowserWindow {
         }
         let r = |x: &Rect| RECT { left: x.x as i32, top: x.y as i32, right: x.right() as i32, bottom: x.bottom() as i32 };
         let page = r(&self.lay.page);
-        let caption = self.lay.caption.iter().map(r).collect();
-        engine::set_bounds(tab.id, page, caption, self.px(metrics::CARD_RADIUS) as i32);
+        engine::set_bounds(tab.id, page, Vec::new(), self.px(metrics::CARD_RADIUS) as i32);
     }
 
     // ---- what a page says ----
@@ -773,6 +796,12 @@ impl BrowserWindow {
         self.redraw();
     }
 
+    pub fn page_icon_changed(&mut self, id: TabId, icon: Option<theme::Icon>) {
+        let Some(tab) = self.tab_mut(id) else { return };
+        tab.icon = icon.map(std::rc::Rc::new);
+        self.redraw();
+    }
+
     pub fn page_url_changed(&mut self, id: TabId, url: &str) {
         let editing = self.field_shown && self.field_focused;
         let is_active = self.active_tab().map(|t| t.id) == Some(id);
@@ -781,7 +810,7 @@ impl BrowserWindow {
         // A page the tab went to from one of the app's own pages is a page now.
         tab.internal.clear();
         tab.crashed = false;
-        if is_active && self.field_shown && !editing {
+        if is_active && !editing && self.field_shown {
             self.set_field(&address::editable(url), false);
         }
         self.redraw();
@@ -871,6 +900,12 @@ impl BrowserWindow {
 
     // ---- the field ----
 
+    /// Called when the "always show the address" setting changes.
+    pub fn sync_url_bar(&mut self) {
+        self.relayout();
+        self.redraw();
+    }
+
     fn show_field(&mut self, shown: bool) {
         if self.field_shown == shown {
             if shown {
@@ -885,6 +920,7 @@ impl BrowserWindow {
                 _ => String::new(),
             };
             self.set_field(&text, true);
+            self.kept = bookmarks::read();
             self.field_focused = true;
             self.caret_on = true;
             // The keys go to the window while the field is up.
@@ -999,14 +1035,19 @@ impl BrowserWindow {
                 out.push(Suggestion { title: tab.shown_title(), detail: "Open tab".into(), url: tab.url.clone(), kind: Kind::Open });
             }
         }
-        for visit in history::read() {
-            if out.len() >= MAX_SUGGESTIONS {
-                return out;
+        history::each(|visits| {
+            for visit in visits {
+                if out.len() >= MAX_SUGGESTIONS {
+                    break;
+                }
+                if (matches(&visit.url) || matches(&visit.title)) && seen.insert(visit.url.to_lowercase()) {
+                    let title = if visit.title.is_empty() { address::pretty(&visit.url) } else { visit.title.clone() };
+                    out.push(Suggestion { title, detail: address::pretty(&visit.url), url: visit.url.clone(), kind: Kind::History });
+                }
             }
-            if (matches(&visit.url) || matches(&visit.title)) && seen.insert(visit.url.to_lowercase()) {
-                let title = if visit.title.is_empty() { address::pretty(&visit.url) } else { visit.title.clone() };
-                out.push(Suggestion { title, detail: address::pretty(&visit.url), url: visit.url, kind: Kind::History });
-            }
+        });
+        if out.len() >= MAX_SUGGESTIONS {
+            return out;
         }
         fn walk(list: &[Bookmark], out: &mut Vec<Suggestion>, seen: &mut HashSet<String>, low: &str) {
             for b in list {
@@ -1024,7 +1065,7 @@ impl BrowserWindow {
                 }
             }
         }
-        walk(&bookmarks::read(), &mut out, &mut seen, &low);
+        walk(&self.kept, &mut out, &mut seen, &low);
         out
     }
 
@@ -1109,10 +1150,20 @@ impl BrowserWindow {
         let low = action.to_lowercase();
         if low == "shield" {
             app::set_shield_on(!app::shield_on());
+        } else if low == "glass" {
+            app::set_glass(!app::glass());
         } else if low == "roomy" {
             app::set_roomy_tabs(!app::roomy_tabs());
         } else if low == "confirm" {
             app::set_confirm_quit(!app::confirm_quit());
+        } else if low == "showurl" {
+            app::set_show_url(!app::show_url());
+            if let Some(tab) = self.tabs.iter().find(|t| t.id == from) {
+                if tab.is_internal() {
+                    engine::load_internal(from, &tab.internal.clone());
+                }
+            }
+            return;
         } else if let Some(id) = low.strip_prefix("engine:") {
             app::set_engine_id(id);
         } else if low.starts_with("custom:") {
@@ -1125,6 +1176,14 @@ impl BrowserWindow {
             shield::pause(host, false);
         } else if low == "clear-history" {
             history::clear();
+        } else if low == "welcome-done" {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == from) {
+                tab.internal = "newtab".into();
+                tab.title = internal::title("newtab").into();
+            }
+            engine::load_internal(from, "newtab");
+            self.relayout();
+            return;
         } else {
             return;
         }
@@ -1259,6 +1318,7 @@ impl BrowserWindow {
                     // So a window that is never closed cleanly still comes
                     // back where it was.
                     write_session();
+                    engine::sleep_idle();
                 } else if w == CARET_TIMER {
                     self.caret_on = !self.caret_on;
                     if self.field_focused {
@@ -1392,16 +1452,23 @@ impl BrowserWindow {
         let door_y = (strip - door) / 2.0;
         let doors_x = column - inset - door * 3.0;
         lay.doors = (0..3).map(|i| Rect::new(doors_x + door * i as f64, door_y, door, door)).collect();
+        lay.foot = (0..2).map(|i| Rect::new(inset + door * i as f64, height - inset - door, door, door)).collect();
 
-        // The caption buttons, at the top right, 46 points wide each.
-        let cw = self.px(metrics::CAPTION);
-        let ch = self.px(32.0);
-        lay.caption = (0..3).map(|i| Rect::new(width - cw * (3 - i) as f64, 0.0, cw, ch)).collect();
+        // Close, minimise and zoom: three lights at the top left of the column.
+        // Each rectangle is the light and a little room around it to hit.
+        let light = self.px(20.0);
+        let light_x = inset + self.px(2.0);
+        let order = [1.0, 2.0, 0.0]; // stored as minimise, maximise, close; shown close, minimise, zoom
+        lay.caption = order.iter().map(|&k| Rect::new(light_x + k * light, (strip - light) / 2.0, light, light)).collect();
 
         // The pins: squares in a row under the band.
         let pin = self.px(metrics::PIN);
         let pin_gap = self.px(metrics::PIN_GAP);
-        let pin_y = strip + self.px(6.0);
+        // With the address always shown, it sits under the band, above the pins.
+        if app::show_url() {
+            lay.address = Rect::new(inset, strip, column - inset * 2.0, self.px(30.0));
+        }
+        let pin_y = if app::show_url() { lay.address.bottom() + self.px(10.0) } else { strip + self.px(6.0) };
         for i in 0..self.pin_tabs().len() {
             let x = inset + i as f64 * (pin + pin_gap);
             if x + pin > column - inset {
@@ -1418,23 +1485,19 @@ impl BrowserWindow {
             lay.rows.push(Rect::new(inset, y, column - inset * 2.0, row_h));
             y += row_h + row_gap;
         }
-        // The square that opens a new page, after the last row.
-        lay.new_tab = Rect::new(inset, y + self.px(2.0), row_h, row_h);
+        // The row that opens a new page, after the last one.
+        lay.new_tab = Rect::new(inset, y, column - inset * 2.0, row_h);
 
-        // The field, over the page when it is up: in the middle of the
-        // window's top, as wide as 560 points.
-        let field_w = self.px(metrics::FIELD_WIDTH).min(width - column - self.px(80.0)).max(self.px(200.0));
-        let field_h = self.px(38.0);
+        // The field sits in the top band while it is open (Ctrl+L).
+        let field_w = self.px(metrics::FIELD_WIDTH).min(width - column - self.px(80.0)).max(self.px(240.0));
+        let field_h = self.px(34.0);
         lay.field = Rect::new(column + (width - column - field_w) / 2.0, (strip - field_h) / 2.0, field_w, field_h);
 
         self.lay = lay;
+        // While the field is open the page moves down under it and its
+        // suggestions, rather than being covered by them.
         if self.field_shown {
-            let area = self.field_area();
-            let below = area.bottom() + gap;
-            if below > self.lay.page.y {
-                self.lay.page.h -= below - self.lay.page.y;
-                self.lay.page.y = below;
-            }
+            self.lay.page.y = self.lay.page.y.max(self.field_area().bottom() + gap);
         }
     }
 
@@ -1463,11 +1526,18 @@ impl BrowserWindow {
             // Drawn into a picture and handed over in one go, so nothing
             // flickers as the column is repainted.
             let (w, h) = (self.width.max(1), self.height.max(1));
+            // A 32-bit picture with alpha, so the glass can show through it.
             let memory = CreateCompatibleDC(dc);
-            let bitmap = CreateCompatibleBitmap(dc, w, h);
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             let old = SelectObject(memory, bitmap);
-            {
-                let g = Gfx::new(memory);
+            if let Some((g, _pixels)) = Gfx::over_pixels(bits.cast(), w, h) {
                 self.paint(&g);
             }
             BitBlt(dc, 0, 0, w, h, memory, 0, 0, SRCCOPY);
@@ -1481,8 +1551,13 @@ impl BrowserWindow {
     fn paint(&mut self, g: &Gfx) {
         let t = theme::get();
         let p = t.palette;
-        g.fill(Rect::new(0.0, 0.0, self.width as f64, self.height as f64), p.frame);
-        g.fill(Rect::new(0.0, 0.0, self.lay.column.w, self.height as f64), p.ground);
+        // With glass the frame and the column are see-through, tinted.
+        let glass = app::glass();
+        let tint = |c: Colour, a: u8| if glass { Colour { a, ..c } } else { c };
+        g.fill(Rect::new(0.0, 0.0, self.width as f64, self.height as f64), tint(p.frame, 110));
+        if !glass {
+            g.fill(Rect::new(0.0, 0.0, self.lay.column.w, self.height as f64), p.ground);
+        }
         self.paint_column(g);
         self.paint_page(g);
         if self.field_shown {
@@ -1499,7 +1574,8 @@ impl BrowserWindow {
         let p = t.palette;
         let radius = self.px(metrics::CARD_RADIUS);
         g.round_rect(self.lay.page, radius, p.card);
-        g.round_corners(self.lay.page, radius, p.frame);
+        let frame = if app::glass() { Colour { a: 110, ..p.frame } } else { p.frame };
+        g.round_corners(self.lay.page, radius, frame);
 
         // A page that hasn't woken yet, or one that crashed, says so.
         let Some(tab) = self.active_tab() else { return };
@@ -1520,6 +1596,18 @@ impl BrowserWindow {
         let p = t.palette;
         let active = self.active;
 
+        if app::show_url() {
+            let a = self.lay.address;
+            g.round_rect(a, self.px(8.0), if self.hot == Hot::Field && !self.field_shown { p.field } else { p.hover });
+            let text = match self.active_tab() {
+                Some(tab) if !tab.is_internal() => tab.shown_url(),
+                Some(tab) => tab.shown_title(),
+                None => String::new(),
+            };
+            let tb = Rect::new(a.x + self.px(10.0), a.y, a.w - self.px(20.0), a.h);
+            g.text(&text, t.title, p.muted, tb, Align::Left, true);
+        }
+
         let pins = self.pin_tabs();
         for (i, r) in self.lay.pins.iter().enumerate() {
             let Some(&index) = pins.get(i) else { break };
@@ -1536,16 +1624,33 @@ impl BrowserWindow {
         for (i, r) in self.lay.rows.iter().enumerate() {
             let Some(&index) = rows.get(i) else { break };
             let over = self.hot == Hot::Row && self.hot_index == Some(i);
-            self.paint_row(g, &self.tabs[index], *r, active == Some(index), over);
+            self.paint_row(g, &self.tabs[index], *r, active == Some(index), over, over && self.hot_close);
         }
 
-        if self.hot == Hot::Plus {
-            g.round_rect(self.lay.new_tab, self.px(7.0), p.hover);
+        for (i, r) in self.lay.foot.iter().enumerate() {
+            let kind = [Hot::Home, Hot::Marks][i];
+            if self.hot == kind {
+                g.round_rect(*r, self.px(6.0), p.hover);
+            }
+            g.glyph([Glyph::Home, Glyph::Bookmark][i], *r, p.muted, self.px(1.2));
         }
-        g.glyph(Glyph::Plus, self.lay.new_tab, p.muted, self.px(1.3));
+
+        let n = self.lay.new_tab;
+        if self.hot == Hot::Plus {
+            g.round_rect(n, self.px(7.0), p.hover);
+        }
+        g.glyph(Glyph::Plus, Rect::new(n.x + self.px(4.0), n.y, self.px(16.0), n.h), p.faint, self.px(1.2));
+        let font = if app::roomy_tabs() { t.title_roomy } else { t.title };
+        g.text("New tab", font, p.faint, Rect::new(n.x + self.px(26.0), n.y, n.w - self.px(30.0), n.h), Align::Left, true);
     }
 
-    fn paint_row(&self, g: &Gfx, tab: &Tab, row: Rect, live: bool, over: bool) {
+    /// The × at the right of a tab's row.
+    fn row_close(&self, row: Rect) -> Rect {
+        let s = (row.h - self.px(8.0)).min(self.px(22.0));
+        Rect::new(row.right() - s - self.px(4.0), row.y + (row.h - s) / 2.0, s, s)
+    }
+
+    fn paint_row(&self, g: &Gfx, tab: &Tab, row: Rect, live: bool, over: bool, over_close: bool) {
         let t = theme::get();
         let p = t.palette;
         if live {
@@ -1554,7 +1659,9 @@ impl BrowserWindow {
             g.round_rect(row, self.px(7.0), p.hover);
         }
         let inset = self.px(9.0);
-        let speaker_room = if tab.muted { self.px(24.0) } else { self.px(6.0) };
+        let close = self.row_close(row);
+        let close_room = row.right() - close.x + self.px(4.0);
+        let speaker_room = close_room + if tab.muted { self.px(20.0) } else { 0.0 };
         let mut text_box = Rect::new(row.x + inset, row.y, row.w - inset - speaker_room, row.h);
         // A page on its way has a dot before its title.
         if tab.loading {
@@ -1565,11 +1672,30 @@ impl BrowserWindow {
         }
         let ink = if live { p.ink } else if tab.asleep { p.faint } else { p.muted };
         let font = if app::roomy_tabs() { t.title_roomy } else { t.title };
+        // The site's icon before the title; until there is one, its letter.
+        let size = self.px(16.0);
+        let spot = Rect::new(text_box.x, row.y + (row.h - size) / 2.0, size, size);
+        if let Some(icon) = &tab.icon {
+            g.image(icon, spot);
+        } else {
+            g.round_rect(spot, self.px(4.0), p.hairline);
+            let letter: String = tab.shown_title().chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
+            g.text(&letter, t.pin, p.muted, spot, Align::Centre, false);
+        }
+        text_box.x += size + self.px(8.0);
+        text_box.w -= size + self.px(8.0);
         g.text(&tab.shown_title(), font, ink, text_box, Align::Left, true);
         if tab.muted {
-            let speaker = Rect::new(row.right() - self.px(26.0), row.y, self.px(18.0), row.h);
+            let speaker = Rect::new(close.x - self.px(20.0), row.y, self.px(18.0), row.h);
             g.glyph(Glyph::SpeakerMute, speaker, if live { p.ink } else { p.muted }, self.px(1.1));
         }
+        if over_close {
+            g.round_rect(close, self.px(5.0), p.field_stroke);
+        }
+        let (cx, cy, k) = (close.x + close.w / 2.0, close.y + close.h / 2.0, self.px(4.0));
+        let ink = if live || over_close { p.ink } else { p.muted };
+        g.line(cx - k, cy - k, cx + k, cy + k, ink, self.px(1.2));
+        g.line(cx + k, cy - k, cx - k, cy + k, ink, self.px(1.2));
     }
 
     fn paint_band(&self, g: &Gfx) {
@@ -1595,30 +1721,28 @@ impl BrowserWindow {
             g.glyph(glyph, *r, if enabled { p.ink } else { p.faint }, self.px(1.3));
         }
 
-        // Minimise, maximise, close, as Windows draws them, faint until the
-        // pointer is on one.
-        let zoomed = unsafe { IsZoomed(self.hwnd) } != 0;
+        // The lights: grey while the window is in the background, and their
+        // signs show while the pointer is on any of them.
+        let front = unsafe { GetForegroundWindow() } == self.hwnd;
+        let over_any = matches!(self.hot, Hot::Minimise | Hot::Maximise | Hot::Close);
+        let colours = [Colour::rgb(1.0, 0.737, 0.18), Colour::rgb(0.157, 0.784, 0.251), Colour::rgb(1.0, 0.373, 0.341)];
         for (i, r) in self.lay.caption.iter().enumerate() {
-            let kind = [Hot::Minimise, Hot::Maximise, Hot::Close][i];
-            let over = self.hot == kind;
-            if over {
-                let fill = if i == 2 { Colour::rgb(0.90, 0.24, 0.22) } else if t.dark { Colour::grey(0.26) } else { Colour::grey(0.90) };
-                g.fill(*r, fill);
-            }
-            let ink = if over && i == 2 { Colour::grey(1.0) } else { p.muted };
-            let s = self.px(5.0);
-            let (cx, cy) = ((r.x + r.w / 2.0).floor() + 0.5, (r.y + r.h / 2.0).floor() + 0.5);
-            match i {
-                0 => g.line(cx - s, cy, cx + s, cy, ink, 1.0),
-                1 if zoomed => {
-                    g.rect_stroke(Rect::new(cx - s, cy - s + 2.0, s * 2.0 - 2.0, s * 2.0 - 2.0), ink, 1.0);
-                    g.line(cx - s + 2.0, cy - s, cx + s, cy - s, ink, 1.0);
-                    g.line(cx + s, cy - s, cx + s, cy + s - 2.0, ink, 1.0);
-                }
-                1 => g.rect_stroke(Rect::new(cx - s, cy - s, s * 2.0, s * 2.0), ink, 1.0),
-                _ => {
-                    g.line(cx - s, cy - s, cx + s, cy + s, ink, 1.0);
-                    g.line(cx + s, cy - s, cx - s, cy + s, ink, 1.0);
+            let d = self.px(12.0);
+            let dot = Rect::new(r.x + (r.w - d) / 2.0, r.y + (r.h - d) / 2.0, d, d);
+            g.round_rect(dot, d / 2.0, if front || over_any { colours[i] } else { p.field_stroke });
+            if over_any {
+                let ink = Colour::grey_a(0.0, 140);
+                let (cx, cy, k) = (dot.x + d / 2.0, dot.y + d / 2.0, self.px(3.0));
+                match i {
+                    0 => g.line(cx - k, cy, cx + k, cy, ink, self.px(1.2)),
+                    1 => {
+                        g.line(cx - k, cy, cx + k, cy, ink, self.px(1.2));
+                        g.line(cx, cy - k, cx, cy + k, ink, self.px(1.2));
+                    }
+                    _ => {
+                        g.line(cx - k, cy - k, cx + k, cy + k, ink, self.px(1.2));
+                        g.line(cx + k, cy - k, cx - k, cy + k, ink, self.px(1.2));
+                    }
                 }
             }
         }
@@ -1639,7 +1763,8 @@ impl BrowserWindow {
             g.round_rect(Rect::new(f.x - i, f.y - i + self.px(2.0), f.w + i * 2.0, f.h + i * 2.0), self.px(8.0) + i, Colour::grey_a(0.0, 7));
         }
         g.round_rect(f, self.px(8.0), p.popup);
-        g.round_rect_stroke(f, self.px(8.0), if self.field_focused { p.muted } else { p.field_stroke }, 1.0);
+        let stroke = if self.field_focused { p.muted } else { p.field_stroke };
+        g.round_rect_stroke(f, self.px(8.0), stroke, 1.0);
 
         // A lock for https, a magnifier for words: the field says what Return
         // will do before you press it.
@@ -1725,30 +1850,34 @@ impl BrowserWindow {
     }
 
     fn mouse_move(&mut self, x: f64, y: f64) {
-        let was = (self.hot, self.hot_index);
+        let was = (self.hot, self.hot_index, self.hot_close);
         self.hot = Hot::None;
         self.hot_index = None;
+        self.hot_close = false;
         if let Some(picked) = self.suggestion_at(x, y) {
             if picked.is_some() && picked != self.picked {
                 self.picked = picked;
                 self.redraw();
             }
-        } else if self.field_shown && self.lay.field.contains(x, y) {
+        } else if (self.field_shown && self.lay.field.contains(x, y)) || (app::show_url() && self.lay.address.contains(x, y)) {
             self.hot = Hot::Field;
         } else if let Some(i) = self.lay.caption.iter().position(|r| r.contains(x, y)) {
             self.hot = [Hot::Minimise, Hot::Maximise, Hot::Close][i];
         } else if let Some(i) = self.lay.doors.iter().position(|r| r.contains(x, y)) {
             self.hot = [Hot::Back, Hot::Forward, Hot::Reload][i];
+        } else if let Some(i) = self.lay.foot.iter().position(|r| r.contains(x, y)) {
+            self.hot = [Hot::Home, Hot::Marks][i];
         } else if let Some(i) = self.lay.pins.iter().position(|r| r.contains(x, y)) {
             self.hot = Hot::Pin;
             self.hot_index = Some(i);
         } else if let Some(i) = self.lay.rows.iter().position(|r| r.contains(x, y)) {
             self.hot = Hot::Row;
             self.hot_index = Some(i);
+            self.hot_close = self.row_close(self.lay.rows[i]).contains(x, y);
         } else if self.lay.new_tab.contains(x, y) {
             self.hot = Hot::Plus;
         }
-        if (self.hot, self.hot_index) != was {
+        if (self.hot, self.hot_index, self.hot_close) != was {
             self.redraw();
         }
     }
@@ -1760,12 +1889,17 @@ impl BrowserWindow {
             }
             return;
         }
+        // The address in the column opens the field to type in.
+        if button == 0 && app::show_url() && self.lay.address.contains(x, y) {
+            self.show_field(true);
+            return;
+        }
         if self.field_shown && self.lay.field.contains(x, y) {
             self.field_focused = true;
             self.field_select_all = false;
             self.caret = self.field_text.len();
             self.caret_on = true;
-            unsafe { SetFocus(self.hwnd) };
+            unsafe { SetFocus(self.hwnd); SetTimer(self.hwnd, CARET_TIMER, 530, None) };
             self.redraw();
             return;
         }
@@ -1812,7 +1946,9 @@ impl BrowserWindow {
         }
         if let Some(i) = self.lay.rows.iter().position(|r| r.contains(x, y)) {
             if let Some(&index) = self.row_tabs().get(i) {
+                let on_close = self.row_close(self.lay.rows[i]).contains(x, y);
                 match button {
+                    0 if on_close => self.close_tab(index),
                     1 => self.close_tab(index),
                     2 => self.tab_menu(index, x, y),
                     _ => self.select_tab(index),
@@ -1822,6 +1958,10 @@ impl BrowserWindow {
         }
         if button == 0 && self.lay.new_tab.contains(x, y) {
             self.new_tab();
+            return;
+        }
+        if let (Some(i), 0) = (self.lay.foot.iter().position(|r| r.contains(x, y)), button) {
+            self.open_internal_page(["newtab", "bookmarks"][i]);
             return;
         }
         // Anywhere else puts the field away, as Escape does.

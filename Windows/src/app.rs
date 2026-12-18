@@ -52,6 +52,14 @@ pub fn set_shield_on(on: bool) {
     window::each(|w| w.reload_shield());
 }
 
+pub fn glass() -> bool {
+    store::setting_bool("appearance.glass", false)
+}
+pub fn set_glass(on: bool) {
+    store::set_bool("appearance.glass", on);
+    window::each(|w| w.apply_theme_now());
+}
+
 pub fn roomy_tabs() -> bool {
     store::setting_bool("sidebar.roomy", false)
 }
@@ -82,6 +90,14 @@ pub fn confirm_quit() -> bool {
 }
 pub fn set_confirm_quit(on: bool) {
     store::set_bool("general.confirmQuit", on);
+}
+
+pub fn show_url() -> bool {
+    store::setting_bool("address.show", true)
+}
+pub fn set_show_url(on: bool) {
+    store::set_bool("address.show", on);
+    window::each(|w| w.sync_url_bar());
 }
 
 // ---- the field's one job ----
