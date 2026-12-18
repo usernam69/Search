@@ -64,6 +64,12 @@ pub mod history {
         })
     }
 
+    /// The list where it is: the field asks on every keystroke, and a copy of
+    /// thousands of visits each time is felt.
+    pub fn each(f: impl FnOnce(&[Visit])) {
+        with(|v| f(v))
+    }
+
     pub fn read() -> Vec<Visit> {
         with(|v| v.clone())
     }
@@ -202,8 +208,17 @@ pub mod session {
         Session { tabs, active }
     }
 
+    /// Asked for on a timer, so the disk is only touched when something has
+    /// changed.
     pub fn write(shape: &Session) {
-        store::write_text("session.json", &serde_json::to_string(shape).unwrap_or_default());
+        thread_local!(static LAST: RefCell<String> = const { RefCell::new(String::new()) });
+        let text = serde_json::to_string(shape).unwrap_or_default();
+        LAST.with(|last| {
+            if *last.borrow() != text {
+                store::write_text("session.json", &text);
+                *last.borrow_mut() = text;
+            }
+        });
     }
 
     pub fn read_closed() -> Vec<ClosedTab> {

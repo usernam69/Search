@@ -30,18 +30,19 @@ Search build.
 - **One browser process for every window.** All tabs share one WebView2
   environment, and its profile lives in `%LOCALAPPDATA%\Search\WebView2`.
 - **Tabs you are not looking at sleep.** A restored tab has no page at all
-  until it is picked. A tab you leave is hidden, asked to give memory back, and
-  suspended, so its timers stop until you come back. A tab playing sound turns
-  the suspend down and plays on.
+  until it is picked. A tab you leave is hidden, and suspended after five
+  minutes off screen, so going straight back to it is instant. A tab playing
+  sound turns the suspend down and plays on.
 - **Shield stays out of the traffic.** WebView2 hands the app only the requests
   to Shield's own hosts; every other request stays inside the browser.
 - **No Edge extras.** SmartScreen, which would send every address to
   Microsoft, Edge's splash screen, its hub apps, password saving and form
   autofill are off.
 
-With Wikipedia, GitHub and BBC News open, each tab visited once, the
-WebView2 build used 434 MB working set and 0.7 s of CPU over 20 idle seconds.
-The CEF build it replaced used 934 MB and 2.3 s on the same PC.
+With Wikipedia, GitHub and BBC News open, the first WebView2 build, which
+suspended tabs at once, used 434 MB working set and 0.7 s of CPU over 20 idle
+seconds; the CEF build it replaced used 934 MB and 2.3 s on the same PC. Tabs
+now stay awake for five minutes, so expect more memory right after browsing.
 
 ## What it does
 

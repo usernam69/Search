@@ -8,7 +8,7 @@
 //! events that turn what a page does into the window's callbacks.
 //!
 //! It is kept light: one browser process for every window; a tab that is not
-//! on screen is hidden, asked to give memory back and then suspended; and
+//! on screen is hidden, and suspended if it stays off screen; and
 //! Shield asks WebView2 for its own hosts' requests only, so every other
 //! request stays inside the browser.
 //!
@@ -73,6 +73,8 @@ struct TabState {
     focused: bool,
     muted: bool,
     loading: bool,
+    /// When it left the screen; None while on it, or once asleep.
+    hidden_since: Option<std::time::Instant>,
     /// The host of the page on screen, which decides what Shield blocks.
     page_host: String,
     /// The Shield script registered with this page, and its id.
@@ -217,10 +219,13 @@ fn apply_bounds(s: &TabState) {
     }
 }
 
-/// On screen, or out of the way. A page that is not on screen is hidden,
-/// asked to give memory back, and suspended: its timers stop until it is
-/// picked again. A page playing sound turns the suspend down and plays on.
-fn apply_visibility(s: &TabState) {
+/// How long a tab is off screen before it is put to sleep. At once would make
+/// going back to the tab you just left wait for it to wake.
+const SLEEP_AFTER: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// On screen, or out of the way. A page that is not on screen is hidden, and
+/// `sleep_idle` suspends it if it stays that way.
+fn apply_visibility(s: &mut TabState) {
     if s.host.is_null() {
         return;
     }
@@ -228,9 +233,7 @@ fn apply_visibility(s: &TabState) {
     let (Some(c), Some(web)) = (&s.controller, &s.webview) else { return };
     unsafe {
         if s.visible {
-            if let Ok(w19) = web.cast::<ICoreWebView2_19>() {
-                let _ = w19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
-            }
+            s.hidden_since = None;
             if let Ok(w3) = web.cast::<ICoreWebView2_3>() {
                 let _ = w3.Resume();
             }
@@ -239,12 +242,29 @@ fn apply_visibility(s: &TabState) {
                 let _ = c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
         } else {
+            s.hidden_since.get_or_insert_with(std::time::Instant::now);
             let _ = c.SetIsVisible(false);
-            if let Ok(w19) = web.cast::<ICoreWebView2_19>() {
-                let _ = w19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+        }
+    }
+}
+
+/// Suspends the tabs that have been off screen for a while: their timers stop
+/// and Windows can take their memory back. A page playing sound turns this
+/// down and plays on.
+pub fn sleep_idle() {
+    let tabs: Vec<Rc<RefCell<TabState>>> = TABS.with(|t| t.borrow().values().cloned().collect());
+    for s in tabs {
+        let web = {
+            let mut st = s.borrow_mut();
+            if !st.hidden_since.is_some_and(|at| at.elapsed() >= SLEEP_AFTER) {
+                continue;
             }
-            if let Ok(w3) = web.cast::<ICoreWebView2_3>() {
-                let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+            st.hidden_since = None;
+            st.webview.clone()
+        };
+        if let Some(w3) = web.and_then(|w| w.cast::<ICoreWebView2_3>().ok()) {
+            let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+            unsafe {
                 let _ = w3.TrySuspend(&done);
             }
         }
@@ -317,7 +337,7 @@ fn on_request(tab: TabId, args: &ICoreWebView2WebResourceRequestedEventArgs) -> 
     if internal::is_internal(&uri) {
         // Made now, on the UI thread, so it shows the settings as they are.
         let page = internal::path(&uri);
-        let known = ["newtab", "settings", "history", "bookmarks", "downloads"].contains(&page.as_str());
+        let known = ["newtab", "settings", "history", "bookmarks", "downloads", "welcome"].contains(&page.as_str());
         let html = if known { internal::html(&page) } else { MISSING_PAGE.to_string() };
         let headers = "Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store";
         if let Some(r) = response(&env, 200, "OK", Some(html.as_bytes()), headers) {
@@ -541,6 +561,22 @@ fn wire(tab: TabId, controller: &ICoreWebView2Controller, web: &ICoreWebView2) -
             &mut token,
         )?;
 
+        // The site's icon, for the tab's row. Older runtimes have no icons.
+        if let Ok(web15) = web.cast::<ICoreWebView2_15>() {
+            web15.add_FaviconChanged(
+                &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
+                    let Some(web15) = sender.and_then(|w| w.cast::<ICoreWebView2_15>().ok()) else { return Ok(()) };
+                    let done = GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                        let icon = if result.is_ok() { stream.and_then(crate::theme::Icon::from_stream) } else { None };
+                        window::with_tab(tab, |w| w.page_icon_changed(tab, icon));
+                        Ok(())
+                    }));
+                    web15.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &done)
+                })),
+                &mut token,
+            )?;
+        }
+
         // The app's own pages, and Shield's hosts: nothing else is handed over.
         web.AddWebResourceRequestedFilter(&HSTRING::from("search://*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
         for filter in shield::request_filters() {
@@ -590,9 +626,9 @@ fn attach(tab: TabId, controller: ICoreWebView2Controller) {
     };
     register_shield(tab);
     {
-        let st = s.borrow();
+        let mut st = s.borrow_mut();
         apply_bounds(&st);
-        apply_visibility(&st);
+        apply_visibility(&mut st);
     }
     if let Some(url) = pending {
         unsafe {
@@ -732,6 +768,7 @@ pub fn create(tab: TabId, parent: HWND, url: &str, page_host_now: &str, muted: b
         focused: false,
         muted,
         loading: true,
+        hidden_since: None,
         page_host: page_host_now.to_string(),
         shield_script: String::new(),
         shield_id: String::new(),
@@ -778,7 +815,7 @@ pub fn set_visible(tab: TabId, visible: bool) {
         changed
     };
     if changed || visible {
-        apply_visibility(&s.borrow());
+        apply_visibility(&mut s.borrow_mut());
     }
 }
 

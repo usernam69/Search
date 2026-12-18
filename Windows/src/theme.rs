@@ -56,7 +56,6 @@ pub struct Palette {
     pub frame: Colour,
     pub side_hover: Colour,
     pub side_tile: Colour,
-    pub safe: Colour,
     /// The page's card in a dark window sits a step above the frame.
     pub card: Colour,
     pub field: Colour,
@@ -79,7 +78,6 @@ impl Palette {
             frame: pair(0.955, 0.075),
             side_hover: pair(0.915, 0.13),
             side_tile: pair(0.925, 0.115),
-            safe: if dark { Colour::rgb(0.29, 0.87, 0.50) } else { Colour::rgb(0.08, 0.50, 0.24) },
             card: pair(1.0, 0.145),
             field: pair(0.955, 0.175),
             field_stroke: pair(0.895, 0.24),
@@ -104,8 +102,6 @@ pub mod metrics {
     pub const SIDE_INSET: f64 = 10.0;
     pub const ROW_GAP: f64 = 2.0;
     pub const PIN_GAP: f64 = 4.0;
-    /// A caption button's width on Windows.
-    pub const CAPTION: f64 = 46.0;
     pub const SUGGESTION_ROW: f64 = 46.0;
 }
 
@@ -233,6 +229,44 @@ pub enum Glyph {
     Speaker,
     SpeakerMute,
     Star,
+    Home,
+    Bookmark,
+}
+
+/// The bitmap a graphics from `Gfx::over_pixels` paints through.
+pub struct Pixels(*mut GpBitmap);
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        unsafe { GdipDisposeImage(self.0.cast()) };
+    }
+}
+
+/// A site's icon, decoded once and drawn at any size.
+pub struct Icon {
+    bitmap: *mut GpBitmap,
+    // GDI+ reads from the stream for as long as the bitmap lives.
+    _stream: windows::Win32::System::Com::IStream,
+}
+
+impl Icon {
+    pub fn from_stream(stream: windows::Win32::System::Com::IStream) -> Option<Icon> {
+        let mut bitmap = null_mut();
+        let ok = unsafe { GdipCreateBitmapFromStream(windows::core::Interface::as_raw(&stream), &mut bitmap) } == Ok;
+        (ok && !bitmap.is_null()).then_some(Icon { bitmap, _stream: stream })
+    }
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe { GdipDisposeImage(self.bitmap.cast()) };
+    }
+}
+
+impl std::fmt::Debug for Icon {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Icon")
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -346,17 +380,22 @@ fn rounded(path: &Path, r: Rect, radius: f64) {
 }
 
 impl Gfx {
-    /// A graphics over `dc`, antialiased, with grayscale text: the window
-    /// paints into a 32-bit bitmap, and ClearType writes no alpha.
-    pub fn new(dc: windows_sys::Win32::Graphics::Gdi::HDC) -> Self {
+    /// A graphics over a 32-bit premultiplied pixel buffer (a DIB section's
+    /// bits), so what is painted keeps its alpha for the glass behind it.
+    pub fn over_pixels(bits: *mut u8, width: i32, height: i32) -> Option<(Self, Pixels)> {
+        const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
+        let mut bitmap = null_mut();
         let mut g = null_mut();
         unsafe {
-            GdipCreateFromHDC(dc, &mut g);
+            if GdipCreateBitmapFromScan0(width, height, width * 4, PIXEL_FORMAT_32BPP_PARGB, bits, &mut bitmap) != Ok {
+                return None;
+            }
+            GdipGetImageGraphicsContext(bitmap.cast(), &mut g);
             GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
             GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
             GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
         }
-        Gfx(g)
+        Some((Gfx(g), Pixels(bitmap)))
     }
 
     /// Painting from here on stays inside `r`, until `unclip`.
@@ -402,11 +441,6 @@ impl Gfx {
         unsafe { GdipDrawLine(self.0, pen.0, x1 as f32, y1 as f32, x2 as f32, y2 as f32) };
     }
 
-    pub fn rect_stroke(&self, r: Rect, c: Colour, width: f64) {
-        let pen = Pen::new(c, width);
-        unsafe { GdipDrawRectangle(self.0, pen.0, r.x as f32, r.y as f32, r.w as f32, r.h as f32) };
-    }
-
     /// One line of text in a box, centred vertically, cut with an ellipsis
     /// when `ellipsis` and it does not fit.
     pub fn text(&self, s: &str, font: Font, c: Colour, r: Rect, align: Align, ellipsis: bool) {
@@ -447,6 +481,13 @@ impl Gfx {
             GdipMeasureString(self.0, t.as_ptr(), t.len() as i32, font.0, &layout, f.0, &mut out, null_mut(), null_mut())
         };
         (if s.is_empty() { 0.0 } else { out.Width as f64 }, out.Height as f64)
+    }
+
+    pub fn image(&self, icon: &Icon, r: Rect) {
+        unsafe {
+            GdipSetInterpolationMode(self.0, InterpolationModeHighQualityBicubic);
+            GdipDrawImageRectI(self.0, icon.bitmap.cast(), r.x.round() as i32, r.y.round() as i32, r.w.round() as i32, r.h.round() as i32);
+        }
     }
 
     pub fn glyph(&self, kind: Glyph, r: Rect, c: Colour, weight: f64) {
@@ -507,6 +548,32 @@ impl Gfx {
                     }
                     GdipAddPathPolygon(p.0, pts.as_ptr(), pts.len() as i32);
                     GdipFillPath(g, brush.gp(), p.0);
+                }
+                Glyph::Home => {
+                    let pts = [
+                        PointF { X: cx - w, Y: cy - h * 0.1 },
+                        PointF { X: cx, Y: cy - h * 1.05 },
+                        PointF { X: cx + w, Y: cy - h * 0.1 },
+                        PointF { X: cx + w * 0.75, Y: cy - h * 0.3 },
+                        PointF { X: cx + w * 0.75, Y: cy + h },
+                        PointF { X: cx - w * 0.75, Y: cy + h },
+                        PointF { X: cx - w * 0.75, Y: cy - h * 0.3 },
+                    ];
+                    let p = Path::new();
+                    GdipAddPathPolygon(p.0, pts.as_ptr(), pts.len() as i32);
+                    GdipDrawPath(g, pen.0, p.0);
+                }
+                Glyph::Bookmark => {
+                    let pts = [
+                        PointF { X: cx - w * 0.7, Y: cy - h },
+                        PointF { X: cx + w * 0.7, Y: cy - h },
+                        PointF { X: cx + w * 0.7, Y: cy + h },
+                        PointF { X: cx, Y: cy + h * 0.45 },
+                        PointF { X: cx - w * 0.7, Y: cy + h },
+                    ];
+                    let p = Path::new();
+                    GdipAddPathPolygon(p.0, pts.as_ptr(), pts.len() as i32);
+                    GdipDrawPath(g, pen.0, p.0);
                 }
                 Glyph::Speaker | Glyph::SpeakerMute => {
                     let p = Path::new();
