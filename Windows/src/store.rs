@@ -129,3 +129,54 @@ pub fn setting_bool(name: &str, fallback: bool) -> bool {
 pub fn setting_int(name: &str, fallback: i32) -> i32 {
     setting(name).and_then(|v| v.trim().parse().ok()).unwrap_or(fallback)
 }
+
+// ---- the default browser ----
+
+/// Puts Search on Windows' list of browsers, for this person only. Picking it
+/// there is theirs to do: Windows lets no app take the place itself.
+pub fn register_browser() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = exe.display().to_string();
+    let (open, icon) = (format!("\"{exe}\" \"%1\""), format!("{exe},0"));
+    let client = "Software\\Clients\\StartMenuInternet\\Search";
+    let can = format!("{client}\\Capabilities");
+    let class = "Software\\Classes\\SearchHTML";
+    let mut values = vec![
+        (class.to_string(), "", "Search HTML Document"),
+        (format!("{class}\\DefaultIcon"), "", icon.as_str()),
+        (format!("{class}\\shell\\open\\command"), "", open.as_str()),
+        (client.to_string(), "", "Search"),
+        (format!("{client}\\DefaultIcon"), "", icon.as_str()),
+        (format!("{client}\\shell\\open\\command"), "", open.as_str()),
+        (can.clone(), "ApplicationName", "Search"),
+        (can.clone(), "ApplicationDescription", "A browser with nothing in the way."),
+        (can.clone(), "ApplicationIcon", icon.as_str()),
+    ];
+    for name in ["http", "https"] {
+        values.push((format!("{can}\\URLAssociations"), name, "SearchHTML"));
+    }
+    for name in [".htm", ".html"] {
+        values.push((format!("{can}\\FileAssociations"), name, "SearchHTML"));
+    }
+    // Last: the list points at Search only once all of the above is there.
+    values.push(("Software\\RegisteredApplications".into(), "Search", can.as_str()));
+    values.iter().all(|(key, name, value)| {
+        let (key, name, value) = (wide(key), wide(name), wide(value));
+        let status = unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32)
+        };
+        status == ERROR_SUCCESS
+    })
+}
+
+/// Whether links open in Search.
+pub fn is_default_browser() -> bool {
+    let key = wide("Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\https\\UserChoice");
+    let name = wide("ProgId");
+    let mut buf = [0u16; 128];
+    let mut size = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+    };
+    status == ERROR_SUCCESS && from_wide(&buf) == "SearchHTML"
+}

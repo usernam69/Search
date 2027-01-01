@@ -41,7 +41,7 @@ cd Windows
 build.bat
 ```
 
-It writes `build\Search.exe`, about 460 KB, which is the whole app. See
+It writes `build\Search.exe`, about 720 KB, which is the whole app. See
 [Windows/README.md](Windows/README.md) for what it does, the shortcuts, and how
 the sources are laid out.
 

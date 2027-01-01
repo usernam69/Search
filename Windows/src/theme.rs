@@ -61,15 +61,54 @@ pub struct Palette {
     pub field: Colour,
     pub field_stroke: Colour,
     pub popup: Colour,
+    /// One of Windows' contrast themes is on: fills alone say nothing.
+    pub contrast: bool,
 }
 
 impl Palette {
+    /// Windows' own colours, while one of its contrast themes is on.
+    fn system() -> Option<Self> {
+        use windows_sys::Win32::Graphics::Gdi::{GetSysColor, COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT};
+        use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST};
+        let of = |index| {
+            let c = unsafe { GetSysColor(index) };
+            Colour { r: c as u8, g: (c >> 8) as u8, b: (c >> 16) as u8, a: 255 }
+        };
+        let mut info: HIGHCONTRASTW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<HIGHCONTRASTW>() as u32;
+        let ok = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, info.cbSize, (&mut info as *mut HIGHCONTRASTW).cast(), 0) };
+        if ok == 0 || info.dwFlags & HCF_HIGHCONTRASTON == 0 {
+            return None;
+        }
+        let (back, ink, face) = (of(COLOR_WINDOW), of(COLOR_WINDOWTEXT), of(COLOR_BTNFACE));
+        Some(Palette {
+            ground: back,
+            ink,
+            muted: ink,
+            faint: of(COLOR_GRAYTEXT),
+            hairline: ink,
+            wash: face,
+            pin_live: face,
+            hover: face,
+            frame: back,
+            side_hover: face,
+            side_tile: back,
+            card: back,
+            field: back,
+            field_stroke: ink,
+            popup: back,
+            contrast: true,
+        })
+    }
+
     pub fn resolve(dark: bool) -> Self {
         let pair = |light: f64, dim: f64| Colour::grey(if dark { dim } else { light });
         Palette {
             ground: pair(1.0, 0.11),
             ink: pair(0.09, 0.93),
-            muted: pair(0.55, 0.58),
+            // At least 4.5:1 on every fill it is written on.
+            muted: pair(0.41, 0.61),
             faint: pair(0.83, 0.32),
             hairline: pair(0.91, 0.20),
             wash: pair(0.937, 0.175),
@@ -82,6 +121,7 @@ impl Palette {
             field: pair(0.955, 0.175),
             field_stroke: pair(0.895, 0.24),
             popup: pair(1.0, 0.16),
+            contrast: false,
         }
     }
 }
@@ -91,6 +131,7 @@ pub mod metrics {
     pub const STRIP: f64 = 52.0;
     pub const CARD_GAP: f64 = 8.0;
     pub const CARD_RADIUS: f64 = 10.0;
+    pub const FIELD_RADIUS: f64 = 8.0;
     pub const SIDE: i32 = 232;
     pub const SIDE_MIN: i32 = 176;
     pub const SIDE_MAX: i32 = 440;
@@ -122,6 +163,10 @@ pub struct Theme {
     pub suggestion: Font,
     pub small: Font,
     pub pin: Font,
+    /// The extension prompt's question.
+    pub heading: Font,
+    /// Segoe's icon font, for the odd symbol.
+    pub symbol: Font,
 }
 
 
@@ -133,15 +178,22 @@ thread_local! {
 /// is one and a half. Fonts are made in pixels so that GDI+ doesn't apply the
 /// screen's DPI a second time on top of that.
 fn make_font(family: &str, points: f64, scale: f64) -> Font {
+    make_styled(family, points, scale, FontStyleRegular)
+}
+
+/// `family` may list several, comma separated: the first this PC has wins,
+/// then Segoe UI.
+fn make_styled(family: &str, points: f64, scale: f64, style: i32) -> Font {
     unsafe {
         let mut fam: *mut GpFontFamily = null_mut();
-        let name = wide(family);
-        if GdipCreateFontFamilyFromName(name.as_ptr(), null_mut(), &mut fam) != Ok || fam.is_null() {
-            let fallback = wide("Segoe UI");
-            GdipCreateFontFamilyFromName(fallback.as_ptr(), null_mut(), &mut fam);
+        for name in family.split(',').map(str::trim).chain(["Segoe UI"]) {
+            let name = wide(name);
+            if GdipCreateFontFamilyFromName(name.as_ptr(), null_mut(), &mut fam) == Ok && !fam.is_null() {
+                break;
+            }
         }
         let mut font: *mut GpFont = null_mut();
-        GdipCreateFont(fam, (points * scale) as f32, FontStyleRegular, UnitPixel, &mut font);
+        GdipCreateFont(fam, (points * scale) as f32, style, UnitPixel, &mut font);
         if !fam.is_null() {
             GdipDeleteFontFamily(fam);
         }
@@ -150,22 +202,54 @@ fn make_font(family: &str, points: f64, scale: f64) -> Font {
 }
 
 /// The theme for a window at `scale`, light or dark. The old fonts are freed.
+/// The colours a window can be washed in: the setting's value, and its label.
+pub const TINTS: [(&str, &str, (u8, u8, u8)); 6] = [
+    ("plain", "None", (0, 0, 0)),
+    ("blue", "Blue", (37, 99, 235)),
+    ("green", "Green", (22, 143, 82)),
+    ("rose", "Rose", (214, 51, 108)),
+    ("amber", "Amber", (202, 122, 12)),
+    ("violet", "Violet", (124, 58, 237)),
+];
+
+impl Palette {
+    /// Backgrounds take a little of the colour, text and controls more of it.
+    fn tinted(mut self, name: &str) -> Palette {
+        let Some(&(_, _, hue)) = TINTS.iter().skip(1).find(|t| t.0 == name) else { return self };
+        let mix = |c: &mut Colour, part: f64| {
+            let to = |from: u8, into: u8| (from as f64 + (into as f64 - from as f64) * part).round() as u8;
+            (c.r, c.g, c.b) = (to(c.r, hue.0), to(c.g, hue.1), to(c.b, hue.2));
+        };
+        for c in [&mut self.ground, &mut self.frame, &mut self.card, &mut self.field, &mut self.popup, &mut self.side_tile, &mut self.pin_live] {
+            mix(c, 0.09);
+        }
+        for c in [&mut self.wash, &mut self.hover, &mut self.side_hover, &mut self.hairline, &mut self.field_stroke] {
+            mix(c, 0.22);
+        }
+        mix(&mut self.ink, 0.30);
+        mix(&mut self.muted, 0.25);
+        mix(&mut self.faint, 0.25);
+        self
+    }
+}
+
 pub fn build(scale: f64, dark: bool) {
-    let text = "Segoe UI Variable Text";
     let theme = Theme {
         scale,
         dark,
-        palette: Palette::resolve(dark),
-        title: make_font(text, 12.5, scale),
-        title_roomy: make_font(text, 14.0, scale),
-        field: make_font(text, 13.5, scale),
-        suggestion: make_font(text, 13.0, scale),
-        small: make_font(text, 11.0, scale),
-        pin: make_font("Segoe UI Variable Display", 11.5, scale),
+        palette: Palette::system().unwrap_or_else(|| Palette::resolve(dark).tinted(&crate::app::tint())),
+        title: make_font("Arial", 12.5, scale),
+        title_roomy: make_font("Arial", 14.0, scale),
+        field: make_font("Arial", 13.5, scale),
+        suggestion: make_font("Arial", 13.0, scale),
+        small: make_font("Arial", 11.0, scale),
+        pin: make_font("Arial", 11.5, scale),
+        heading: make_styled("Arial", 15.0, scale, FontStyleBold),
+        symbol: make_font("Segoe Fluent Icons, Segoe MDL2 Assets", 20.0, scale),
     };
     THEME.with(|t| {
         if let Some(old) = t.borrow_mut().replace(theme) {
-            for f in [old.title, old.title_roomy, old.field, old.suggestion, old.small, old.pin] {
+            for f in [old.title, old.title_roomy, old.field, old.suggestion, old.small, old.pin, old.heading, old.symbol] {
                 if !f.0.is_null() {
                     unsafe { GdipDeleteFont(f.0) };
                 }
@@ -205,11 +289,7 @@ impl Rect {
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
     }
-    pub fn union(&self, o: &Rect) -> Rect {
-        let l = self.x.min(o.x);
-        let t = self.y.min(o.y);
-        Rect::new(l, t, self.right().max(o.right()) - l, self.bottom().max(o.bottom()) - t)
-    }
+
     fn gp(&self) -> RectF {
         RectF { X: self.x as f32, Y: self.y as f32, Width: self.w as f32, Height: self.h as f32 }
     }
@@ -231,6 +311,57 @@ pub enum Glyph {
     Star,
     Home,
     Bookmark,
+    /// The page on screen is kept.
+    BookmarkFull,
+    Menu,
+    Clock,
+    Globe,
+}
+
+/// Which place between the letters of `text` is nearest `x` pixels along it.
+pub fn caret_at(text: &[char], font: Font, x: f64) -> usize {
+    let mut pixel = [0u8; 4];
+    let Some((g, _pixels)) = Gfx::over_pixels(pixel.as_mut_ptr(), 1, 1) else { return text.len() };
+    let width = |n: usize| g.measure(&text[..n].iter().collect::<String>(), font).0;
+    let (mut low, mut high) = (0, text.len());
+    while low < high {
+        let mid = (low + high) / 2;
+        if (width(mid) + width(mid + 1)) / 2.0 <= x {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+/// Paints `hwnd` (`w` by `h`) in one go, through a 32-bit picture with
+/// alpha: nothing flickers, and glass can show through. Call on WM_PAINT.
+pub fn paint_window(hwnd: windows_sys::Win32::Foundation::HWND, w: i32, h: i32, paint: impl FnOnce(&Gfx)) {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let (w, h) = (w.max(1), h.max(1));
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let memory = CreateCompatibleDC(dc);
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let old = SelectObject(memory, bitmap);
+        if let Some((g, _pixels)) = Gfx::over_pixels(bits.cast(), w, h) {
+            paint(&g);
+        }
+        BitBlt(dc, 0, 0, w, h, memory, 0, 0, SRCCOPY);
+        SelectObject(memory, old);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        EndPaint(hwnd, &ps);
+    }
 }
 
 /// The bitmap a graphics from `Gfx::over_pixels` paints through.
@@ -343,15 +474,20 @@ impl Format {
                 },
             );
             GdipSetStringFormatTrimming(f, if ellipsis { StringTrimmingEllipsisCharacter } else { StringTrimmingNone });
-            GdipSetStringFormatFlags(f, StringFormatFlagsNoWrap as i32);
+            GdipSetStringFormatFlags(f, StringFormatFlagsNoWrap);
         }
         Format(f)
     }
     fn measuring() -> Self {
-        let mut f = null_mut();
+        let (mut plain, mut f) = (null_mut(), null_mut());
         unsafe {
-            GdipCreateStringFormat(0, 0, &mut f);
-            GdipSetStringFormatFlags(f, (StringFormatFlagsNoWrap | StringFormatFlagsMeasureTrailingSpaces) as i32);
+            // Typographic: the default format pads each end of a line, which
+            // left the caret a gap away from the last letter.
+            GdipStringFormatGetGenericTypographic(&mut plain);
+            GdipCloneStringFormat(plain, &mut f);
+            let mut flags = 0;
+            GdipGetStringFormatFlags(f, &mut flags);
+            GdipSetStringFormatFlags(f, flags | (StringFormatFlagsNoWrap | StringFormatFlagsMeasureTrailingSpaces));
         }
         Format(f)
     }
@@ -393,7 +529,10 @@ impl Gfx {
             GdipGetImageGraphicsContext(bitmap.cast(), &mut g);
             GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
             GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+            // ClearType: sharp without being blocky. With glass it has no
+            // solid colour behind it to blend into, and leaves fringes.
+            // shortcut: grey smoothing on glass; DirectWrite if that matters.
+            GdipSetTextRenderingHint(g, if crate::app::glass() { TextRenderingHintAntiAlias } else { TextRenderingHintClearTypeGridFit });
         }
         Some((Gfx(g), Pixels(bitmap)))
     }
@@ -454,6 +593,23 @@ impl Gfx {
         unsafe { GdipDrawString(self.0, t.as_ptr(), t.len() as i32, font.0, &rect, f.0, b.gp()) };
     }
 
+    /// Text that wraps inside `r`, from its top left.
+    pub fn paragraph(&self, s: &str, font: Font, c: Colour, r: Rect) {
+        if s.is_empty() || font.0.is_null() {
+            return;
+        }
+        let t = utf16(s);
+        let b = Brush::new(c);
+        let mut f = null_mut();
+        let rect = r.gp();
+        unsafe {
+            GdipCreateStringFormat(0, 0, &mut f);
+            GdipSetStringFormatTrimming(f, StringTrimmingEllipsisWord);
+            GdipDrawString(self.0, t.as_ptr(), t.len() as i32, font.0, &rect, f, b.gp());
+            GdipDeleteStringFormat(f);
+        }
+    }
+
     /// One line of text from a point, never clipped by a layout box: the
     /// field's text, which scrolls. Returns nothing; measure with `width`.
     pub fn text_at(&self, s: &str, font: Font, c: Colour, x: f64, y: f64) {
@@ -478,9 +634,15 @@ impl Gfx {
         let layout = RectF { X: 0.0, Y: 0.0, Width: 0.0, Height: 0.0 };
         let mut out = RectF { X: 0.0, Y: 0.0, Width: 0.0, Height: 0.0 };
         unsafe {
-            GdipMeasureString(self.0, t.as_ptr(), t.len() as i32, font.0, &layout, f.0, &mut out, null_mut(), null_mut())
-        };
+            GdipMeasureString(self.0, t.as_ptr(), t.len() as i32, font.0, &layout, f.0, &mut out, null_mut(), null_mut());
+        }
         (if s.is_empty() { 0.0 } else { out.Width as f64 }, out.Height as f64)
+    }
+
+    /// Part of a circle, from `start` degrees on for `sweep`.
+    pub fn arc(&self, r: Rect, start: f64, sweep: f64, c: Colour, width: f64) {
+        let pen = Pen::new(c, width);
+        unsafe { GdipDrawArc(self.0, pen.0, r.x as f32, r.y as f32, r.w as f32, r.h as f32, start as f32, sweep as f32) };
     }
 
     pub fn image(&self, icon: &Icon, r: Rect) {
@@ -563,7 +725,24 @@ impl Gfx {
                     GdipAddPathPolygon(p.0, pts.as_ptr(), pts.len() as i32);
                     GdipDrawPath(g, pen.0, p.0);
                 }
-                Glyph::Bookmark => {
+                Glyph::Menu => {
+                    for i in -1..=1 {
+                        let x = cx + i as f32 * w * 0.8;
+                        let d = w * 0.22;
+                        GdipFillEllipse(g, brush.gp(), x - d, cy - d, d * 2.0, d * 2.0);
+                    }
+                }
+                Glyph::Clock => {
+                    GdipDrawEllipse(g, pen.0, cx - w, cy - w, w * 2.0, w * 2.0);
+                    GdipDrawLine(g, pen.0, cx, cy - w * 0.55, cx, cy);
+                    GdipDrawLine(g, pen.0, cx, cy, cx + w * 0.45, cy + w * 0.25);
+                }
+                Glyph::Globe => {
+                    GdipDrawEllipse(g, pen.0, cx - w, cy - w, w * 2.0, w * 2.0);
+                    GdipDrawEllipse(g, pen.0, cx - w * 0.42, cy - w, w * 0.84, w * 2.0);
+                    GdipDrawLine(g, pen.0, cx - w, cy, cx + w, cy);
+                }
+                Glyph::Bookmark | Glyph::BookmarkFull => {
                     let pts = [
                         PointF { X: cx - w * 0.7, Y: cy - h },
                         PointF { X: cx + w * 0.7, Y: cy - h },
@@ -573,6 +752,9 @@ impl Gfx {
                     ];
                     let p = Path::new();
                     GdipAddPathPolygon(p.0, pts.as_ptr(), pts.len() as i32);
+                    if kind == Glyph::BookmarkFull {
+                        GdipFillPath(g, brush.gp(), p.0);
+                    }
                     GdipDrawPath(g, pen.0, p.0);
                 }
                 Glyph::Speaker | Glyph::SpeakerMute => {
@@ -617,4 +799,35 @@ pub fn startup() {
     };
     let mut token = 0usize;
     unsafe { GdiplusStartup(&mut token, &input, null_mut()) };
+}
+
+#[cfg(test)]
+mod tint_tests {
+    use super::*;
+
+    fn light(c: Colour) -> f64 {
+        let f = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+    }
+
+    /// Every colour, light and dark, leaves the text easy to read.
+    #[test]
+    fn tinted_text_stays_readable() {
+        for dark in [false, true] {
+            let plain = Palette::resolve(dark);
+            assert_eq!(Palette::resolve(dark).tinted("plain").ground.hex(), plain.ground.hex());
+            for (name, _, _) in TINTS.iter().skip(1) {
+                let p = Palette::resolve(dark).tinted(name);
+                assert_ne!(p.ground.hex(), plain.ground.hex(), "{name}");
+                for ground in [p.ground, p.card] {
+                    let (a, b) = (light(p.ink), light(ground));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 7.0, "{name} dark={dark}: {ratio:.1}");
+                }
+            }
+        }
+    }
 }

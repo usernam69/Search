@@ -33,15 +33,31 @@ pub fn engine_id() -> String {
     store::setting("search.engine").unwrap_or_else(|| "google".into())
 }
 pub fn set_engine_id(id: &str) {
-    if ENGINES.iter().any(|e| e.id == id) {
+    // Custom, with nowhere to send the words, would ask Google without saying so.
+    if ENGINES.iter().any(|e| e.id == id) && (id != "custom" || is_template(&custom_engine_template())) {
         store::set_setting("search.engine", id);
     }
+}
+/// Whether an address can be searched with: `%s` marks where the words go.
+fn is_template(text: &str) -> bool {
+    text.contains("%s") && !text.contains(char::is_whitespace)
 }
 pub fn custom_engine_template() -> String {
     store::setting("search.custom").unwrap_or_default()
 }
+/// A custom engine worth keeping is the one to search with from here on; an
+/// empty one is given up.
 pub fn set_custom_engine_template(text: &str) {
-    store::set_setting("search.custom", text.trim());
+    let text = text.trim();
+    if is_template(text) {
+        store::set_setting("search.custom", text);
+        set_engine_id("custom");
+    } else if text.is_empty() {
+        store::set_setting("search.custom", "");
+        if engine_id() == "custom" {
+            set_engine_id("google");
+        }
+    }
 }
 
 pub fn shield_on() -> bool {
@@ -52,8 +68,15 @@ pub fn set_shield_on(on: bool) {
     window::each(|w| w.reload_shield());
 }
 
+pub fn darken_pages() -> bool {
+    store::setting_bool("appearance.darkenPages", false)
+}
+pub fn set_darken_pages(on: bool) {
+    store::set_bool("appearance.darkenPages", on);
+}
+
 pub fn glass() -> bool {
-    store::setting_bool("appearance.glass", false)
+    store::setting_bool("appearance.glass", false) && !crate::theme::get().palette.contrast
 }
 pub fn set_glass(on: bool) {
     store::set_bool("appearance.glass", on);
@@ -66,6 +89,24 @@ pub fn roomy_tabs() -> bool {
 pub fn set_roomy_tabs(on: bool) {
     store::set_bool("sidebar.roomy", on);
     window::each(|w| w.relayout());
+}
+
+pub fn save_passwords() -> bool {
+    store::setting_bool("privacy.savePasswords", false)
+}
+pub fn set_save_passwords(on: bool) {
+    store::set_bool("privacy.savePasswords", on);
+    crate::engine::passwords_changed();
+}
+
+/// The colour washed over the window and Search's own pages.
+pub fn tint() -> String {
+    store::setting("appearance.tint").unwrap_or_else(|| "plain".into())
+}
+pub fn set_tint(name: &str) {
+    let known = crate::theme::TINTS.iter().any(|t| t.0 == name);
+    store::set_setting("appearance.tint", if known { name } else { "plain" });
+    window::each(|w| w.apply_theme_now());
 }
 
 /// "system", "light" or "dark".
@@ -82,6 +123,7 @@ pub fn set_appearance(look: &str) {
         _ => "system",
     };
     store::set_setting("appearance", look);
+    crate::engine::apply_color_scheme();
     window::each(|w| w.apply_theme_now());
 }
 
@@ -141,7 +183,7 @@ pub fn search_url(words: &str) -> String {
     let mut template = engine.url.to_string();
     if engine.id == "custom" {
         template = custom_engine_template();
-        if template.is_empty() || !template.contains("%s") {
+        if !is_template(&template) {
             template = ENGINES[0].url.to_string();
         }
         if !template.contains("://") {
@@ -154,6 +196,11 @@ pub fn search_url(words: &str) -> String {
     }
 }
 
+/// The app's own page that `low`, typed, names.
+pub fn resolve_page(low: &str) -> Option<&'static str> {
+    ["settings", "history", "bookmarks", "downloads"].into_iter().find(|page| low == *page || low.strip_prefix("search://") == Some(*page))
+}
+
 /// The address `typed` means: one of the app's pages, a file on this PC, a
 /// place, or words to search. Empty for nothing typed.
 pub fn resolve(typed: &str) -> String {
@@ -162,10 +209,8 @@ pub fn resolve(typed: &str) -> String {
         return String::new();
     }
     let low = text.to_lowercase();
-    for page in ["settings", "history", "bookmarks", "downloads"] {
-        if low == page || low == format!("search://{page}") {
-            return internal::url(page);
-        }
+    if let Some(page) = resolve_page(&low) {
+        return internal::url(page);
     }
     if low.starts_with("search://") {
         return internal::url(&internal::path(text));
@@ -182,6 +227,13 @@ pub fn resolve(typed: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn templates() {
+        assert!(is_template("https://a.com/?q=%s"));
+        assert!(!is_template("https://a.com/?q="));
+        assert!(!is_template(""));
+    }
 
     #[test]
     fn encoding() {
