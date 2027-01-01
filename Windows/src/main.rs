@@ -8,6 +8,8 @@ mod address;
 mod app;
 mod data;
 mod engine;
+mod extensions;
+mod import;
 mod internal;
 mod shield;
 mod store;
@@ -33,7 +35,7 @@ fn link_from_args() -> Option<String> {
         if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("file:") {
             Some(a)
         } else {
-            address::file_from(&a)
+            address::file_from(&a).map(|path| address::file_url(&path))
         }
     })
 }

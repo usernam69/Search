@@ -3,13 +3,12 @@
 //! learn and nothing else to press.
 //!
 //! Windows' own caption is not drawn. The column's band takes the title bar's
-//! place, with back, forward and reload at the top of the column, and the
-//! system's minimise, maximise and close are drawn at the top right where
-//! Windows puts them, faint until the pointer comes near.
+//! place, with close, minimise and zoom as three lights at its left, and back,
+//! forward and reload at its right.
 //!
 //! The page is WebView2's child window, which Windows composites above everything
-//! the window paints. So while the field is up the page steps down below it,
-//! and comes back up when the field goes.
+//! the window paints. So while the field is up its shape is cut out of the
+//! page, and the window's own painting shows there.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -17,29 +16,35 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
-use windows_sys::Win32::UI::Controls::MARGINS;
+use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::data::{bookmarks, history, session, Bookmark, ClosedTab, Session, SessionTab};
+use crate::data::{bookmarks, downloads, history, session, Bookmark, ClosedTab, Session, SessionTab};
 use crate::theme::{metrics, Align, Colour, Gfx, Glyph, Rect};
 use crate::wide::{from_wide, wide};
-use crate::{address, app, engine, internal, shield, store, theme};
+use crate::{address, app, engine, extensions, import, internal, shield, store, theme};
 
 pub type TabId = u64;
 
 pub const CLASS: &str = "SearchBrowserWindow";
 const SESSION_TIMER: usize = 1;
 const CARET_TIMER: usize = 2;
+/// Takes the word at the foot of the column away again.
+const NOTE_TIMER: usize = 3;
+/// Turns the ring on the tabs that are loading.
+const SPIN_TIMER: usize = 4;
 const MAX_SUGGESTIONS: usize = 7;
+/// The workspaces: each window shows one's tabs at a time.
+const SPACES: [&str; 3] = ["Home", "School", "Work"];
 
 // ---- a tab ----
 
@@ -65,11 +70,15 @@ pub struct Tab {
     pub can_back: bool,
     pub can_forward: bool,
     pub muted: bool,
+    /// Its workspace, a place in `SPACES`.
+    pub space: u8,
     /// Restored, not yet woken: no browser yet.
     pub asleep: bool,
     pub crashed: bool,
     /// The site's icon, once the page has said what it is.
     pub icon: Option<std::rc::Rc<theme::Icon>>,
+    /// The tab a link opened this one from: closing this goes back to it.
+    pub opener: TabId,
 }
 
 impl Tab {
@@ -165,7 +174,11 @@ pub fn reap() {
 
 /// A window of its own, with last session's tabs when `restore`.
 pub fn open(restore: bool) -> Option<*mut BrowserWindow> {
-    let window = Box::into_raw(Box::new(BrowserWindow::default()));
+    open_as(restore, false)
+}
+
+fn open_as(restore: bool, private: bool) -> Option<*mut BrowserWindow> {
+    let window = Box::into_raw(Box::new(BrowserWindow { private, ..Default::default() }));
     if unsafe { (*window).create(restore) } {
         unsafe { (*window).show_and_focus() };
         Some(window)
@@ -203,8 +216,15 @@ pub fn quit(ask_first: bool) {
 fn write_session() {
     let mut shape = Session::default();
     let front = front();
+    // With only private windows left, the last session stands.
+    if live().iter().all(|&w| unsafe { (*w).private }) {
+        return;
+    }
     for w in live() {
         let w = unsafe { &*w };
+        if w.private {
+            continue;
+        }
         for (i, tab) in w.tabs.iter().enumerate() {
             if tab.is_internal() || tab.url.is_empty() {
                 continue;
@@ -219,6 +239,7 @@ fn write_session() {
                 name: tab.name.clone(),
                 home: tab.home.clone(),
                 muted: tab.muted,
+                space: tab.space,
             });
         }
     }
@@ -245,6 +266,22 @@ enum Hot {
     Close,
     Home,
     Marks,
+    Menu,
+    /// The column's right edge, which widens it.
+    Edge,
+}
+
+/// The places at the foot of the column, in order.
+const FOOT: [Hot; 3] = [Hot::Home, Hot::Marks, Hot::Menu];
+
+/// What the held button is moving.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Drag {
+    #[default]
+    None,
+    Field,
+    Edge,
+    Tab(TabId),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -274,11 +311,15 @@ struct Layout {
     new_tab: Rect,
     pins: Vec<Rect>,
     rows: Vec<Rect>,
+    /// Where the rows show; those scrolled past it do not.
+    list: Rect,
+    /// How far the rows can scroll.
+    most: f64,
     /// Back, forward, reload.
     doors: Vec<Rect>,
     /// Minimise, maximise, close.
     caption: Vec<Rect>,
-    /// Home and bookmarks, at the foot of the column.
+    /// Home, bookmarks and the menu, at the foot of the column.
     foot: Vec<Rect>,
 }
 
@@ -292,14 +333,37 @@ pub struct BrowserWindow {
 
     tabs: Vec<Tab>,
     active: Option<usize>,
+    /// The workspace on screen, and the tab each was last left on.
+    space: u8,
+    left_on: [TabId; 3],
+    /// Two tabs that show side by side, left then right, while either is picked.
+    split: Option<(TabId, TabId)>,
     column_width: i32,
     lay: Layout,
+    /// How far the rows are scrolled.
+    scroll: f64,
+    /// The next layout brings the tab on screen into view.
+    reveal: bool,
+    /// The page on screen is bookmarked.
+    kept_page: bool,
+    /// A word at the foot of the column on what a key just did.
+    note: String,
+    spin: u32,
+    /// Windows' own tooltip, and the text it was last given.
+    tip: HWND,
+    tip_text: Vec<u16>,
+    drag: Drag,
 
     field_shown: bool,
+    /// The field is looking through the open tabs, not for an address.
+    tab_search: bool,
     field_focused: bool,
-    field_select_all: bool,
     field_text: Vec<char>,
     caret: usize,
+    /// The other end of what is selected; the caret itself when nothing is.
+    anchor: usize,
+    /// The first half of a character that WM_CHAR sends in two.
+    half: u16,
     caret_on: bool,
     field_scroll: f64,
     suggestions: Vec<Suggestion>,
@@ -307,6 +371,8 @@ pub struct BrowserWindow {
     kept: Vec<Bookmark>,
     picked: Option<usize>,
 
+    /// A private window: no history, no session, no closed tabs.
+    pub private: bool,
     hot: Hot,
     hot_index: Option<usize>,
     /// The pointer is over the hot row's close button.
@@ -369,7 +435,40 @@ fn register_class() {
     }
 }
 
-fn system_dark() -> bool {
+/// Where a maximised window goes on `monitor`: its work area, less two
+/// pixels on any edge with a taskbar that hides itself, or that taskbar could
+/// never come back out over the window.
+fn maximised_rect(monitor: HMONITOR) -> Option<RECT> {
+    use windows_sys::Win32::UI::Shell::{SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETAUTOHIDEBAREX, APPBARDATA};
+    unsafe {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut mi) == 0 {
+            return None;
+        }
+        let mut r = mi.rcWork;
+        let m = mi.rcMonitor;
+        if (r.left, r.top, r.right, r.bottom) == (m.left, m.top, m.right, m.bottom) {
+            for edge in [ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM] {
+                let mut bar: APPBARDATA = std::mem::zeroed();
+                bar.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+                bar.uEdge = edge;
+                bar.rc = m;
+                if SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut bar) != 0 {
+                    match edge {
+                        ABE_LEFT => r.left += 2,
+                        ABE_TOP => r.top += 2,
+                        ABE_RIGHT => r.right -= 2,
+                        _ => r.bottom -= 2,
+                    }
+                }
+            }
+        }
+        Some(r)
+    }
+}
+
+pub fn system_dark() -> bool {
     let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
     let name = wide("AppsUseLightTheme");
     let mut value: u32 = 1;
@@ -378,6 +477,49 @@ fn system_dark() -> bool {
         RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut value as *mut u32).cast(), &mut size)
     };
     ok == 0 && value == 0
+}
+
+/// Menus follow Search's light or dark, not only Windows'. The two calls have
+/// no names, only numbers, and every Windows since 1903 has them.
+fn dark_menus(dark: bool) {
+    unsafe {
+        let library = LoadLibraryW(wide("uxtheme.dll").as_ptr());
+        if library.is_null() {
+            return;
+        }
+        let (mode, flush) = (GetProcAddress(library, 135 as *const u8), GetProcAddress(library, 136 as *const u8));
+        if let (Some(mode), Some(flush)) = (mode, flush) {
+            let mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(mode);
+            let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+            mode(if dark { 2 } else { 3 }); // ForceDark, ForceLight
+            flush();
+        }
+    }
+}
+
+/// Whether Windows is set to show movement.
+fn animations() -> bool {
+    let mut on: i32 = 1;
+    unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+    on != 0
+}
+
+/// The start of the word before `at`, or the end of the one after it. The
+/// marks between the parts of an address end a word too.
+fn word_edge(text: &[char], mut at: usize, back: bool) -> usize {
+    let from = at;
+    let next = |at: usize| if back { at.checked_sub(1).map(|i| text[i]) } else { text.get(at).copied() };
+    let step = |at: usize| if back { at - 1 } else { at + 1 };
+    while next(at).is_some_and(char::is_whitespace) {
+        at = step(at);
+    }
+    while next(at).is_some_and(|c| !c.is_whitespace() && !"/.?&=#".contains(c)) {
+        at = step(at);
+    }
+    if at == from && next(at).is_some() {
+        at = step(at);
+    }
+    at
 }
 
 impl BrowserWindow {
@@ -446,6 +588,11 @@ impl BrowserWindow {
         unsafe {
             let corner: i32 = 2; // DWMWCP_ROUND
             DwmSetWindowAttribute(hwnd, 33, (&corner as *const i32).cast(), 4);
+            // One tool, moved to whatever the pointer is on.
+            let class = wide("tooltips_class32");
+            self.tip = CreateWindowExW(WS_EX_TOPMOST, class.as_ptr(), std::ptr::null(), WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, hwnd, null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
+            SendMessageW(self.tip, TTM_ADDTOOLW, 0, &self.tool(Rect::default()) as *const _ as LPARAM);
+            SendMessageW(self.tip, TTM_SETMAXTIPWIDTH, 0, self.px(420.0) as LPARAM);
         }
         self.apply_theme();
 
@@ -461,6 +608,7 @@ impl BrowserWindow {
                     pin: entry.pin.clone(),
                     home: entry.home.clone(),
                     muted: entry.muted,
+                    space: entry.space.min(2),
                     // Costs nothing until it is picked: no browser, no process.
                     asleep: true,
                     ..Default::default()
@@ -474,7 +622,7 @@ impl BrowserWindow {
             // The very first window of a new copy says hello, once.
             let first = !store::setting_bool("welcome.shown", false);
             store::set_bool("welcome.shown", true);
-            self.add_internal_page(if first { "welcome" } else { "newtab" }, false);
+            self.add_internal_page(if first { "setup" } else { "newtab" }, false);
         }
         let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         unsafe { GetClientRect(hwnd, &mut client) };
@@ -540,10 +688,8 @@ impl BrowserWindow {
 
     pub fn apply_theme_now(&mut self) {
         self.apply_theme();
-        if let Some(tab) = self.active_tab().cloned() {
-            if tab.is_internal() && engine::has(tab.id) {
-                engine::load_internal(tab.id, &tab.internal);
-            }
+        for tab in self.tabs.iter().filter(|t| t.is_internal() && engine::has(t.id)) {
+            engine::load_internal(tab.id, &tab.internal);
         }
         self.relayout();
     }
@@ -564,6 +710,9 @@ impl BrowserWindow {
         };
         self.dark = dark;
         theme::build(self.scale, dark);
+        dark_menus(dark);
+        let look = wide(if dark { "DarkMode_Explorer" } else { "Explorer" });
+        unsafe { SetWindowTheme(self.tip, look.as_ptr(), std::ptr::null()) };
         let t = theme::get();
         unsafe {
             let use_dark: i32 = dark as i32;
@@ -600,7 +749,8 @@ impl BrowserWindow {
 
     fn update_title(&self) {
         let title = self.active_tab().map(|t| t.shown_title()).unwrap_or_else(|| "Search".into());
-        let text = wide(&format!("{title} — Search"));
+        let private = if self.private { " (Private)" } else { "" };
+        let text = wide(&format!("{title} — Search{private}"));
         unsafe { SetWindowTextW(self.hwnd, text.as_ptr()) };
     }
 
@@ -624,7 +774,7 @@ impl BrowserWindow {
 
     fn add_tab(&mut self, url: &str, background: bool) -> TabId {
         let id = next_tab_id();
-        self.tabs.push(Tab { id, url: url.to_string(), ..Default::default() });
+        self.tabs.push(Tab { id, url: url.to_string(), space: self.space, ..Default::default() });
         if background {
             // Asleep until picked, like a restored tab.
             self.tabs.last_mut().unwrap().asleep = true;
@@ -638,7 +788,7 @@ impl BrowserWindow {
     fn add_internal_page(&mut self, page: &str, background: bool) -> TabId {
         let id = next_tab_id();
         let page = internal::path(page);
-        self.tabs.push(Tab { id, title: internal::title(&page).into(), internal: page, ..Default::default() });
+        self.tabs.push(Tab { id, title: internal::title(&page).into(), internal: page, space: self.space, ..Default::default() });
         if background {
             self.relayout();
         } else {
@@ -651,7 +801,7 @@ impl BrowserWindow {
     /// one already open.
     fn open_internal_page(&mut self, page: &str) {
         let page = internal::path(page);
-        if let Some(i) = self.tabs.iter().position(|t| t.internal == page) {
+        if let Some(i) = self.tabs.iter().position(|t| t.internal == page && t.space == self.space) {
             self.select_tab(i);
         } else {
             self.add_internal_page(&page, false);
@@ -664,7 +814,7 @@ impl BrowserWindow {
         }
         let tab = self.tabs[index].clone();
         // A closed tab can come back with Ctrl+Shift+T.
-        if !tab.is_internal() && !tab.url.is_empty() {
+        if !self.private && !tab.is_internal() && !tab.url.is_empty() {
             let mut closed = session::read_closed();
             closed.push(ClosedTab { url: tab.url.clone(), title: tab.shown_title(), index });
             if closed.len() > 25 {
@@ -675,15 +825,27 @@ impl BrowserWindow {
         engine::destroy(tab.id);
         let was_active = self.active == Some(index);
         self.tabs.remove(index);
+        if let Some((a, b)) = self.split.filter(|&(a, b)| a == tab.id || b == tab.id) {
+            // The other half leaves the screen too; picking it brings it back.
+            let other = if a == tab.id { b } else { a };
+            if was_active && engine::has(other) {
+                engine::set_visible(other, false);
+            }
+            self.split = None;
+        }
+        // Back to the page whose link this was, else the neighbour, and never
+        // out of the workspace.
+        let same = |i: &usize| self.tabs[*i].space == tab.space;
+        let next = self.index_of(tab.opener).filter(same).or_else(|| (index..self.tabs.len()).find(same)).or_else(|| (0..index.min(self.tabs.len())).rev().find(same));
 
-        if self.tabs.is_empty() {
+        if self.tabs.is_empty() || (was_active && next.is_none()) {
             self.active = None;
             self.add_internal_page("newtab", false);
             return;
         }
         if was_active {
             self.active = None;
-            self.select_tab(index.min(self.tabs.len() - 1));
+            self.select_tab(next.unwrap_or(0));
         } else {
             if let Some(a) = self.active {
                 if index < a {
@@ -704,19 +866,22 @@ impl BrowserWindow {
             self.attach(id);
             return;
         }
-        if let Some(prev) = self.active_tab().map(|t| t.id) {
-            if prev != id && engine::has(prev) {
-                engine::set_visible(prev, false);
+        let before = self.panes();
+        self.active = Some(index);
+        self.space = self.tabs[index].space;
+        self.left_on[self.space as usize] = id;
+        self.reveal = true;
+        self.check_kept();
+        for (old, _) in before {
+            if engine::has(old) && !self.panes().iter().any(|p| p.0 == old) {
+                engine::set_visible(old, false);
             }
         }
-        self.active = Some(index);
-        // A tab restored from last session wakes here, with the page it was
-        // left on.
-        self.tabs[index].asleep = false;
-        if engine::has(id) {
-            self.attach(id);
-        } else {
-            self.make_page(id);
+        self.show_panes();
+        let open = self.in_order();
+        if let Some(at) = open.iter().position(|&i| i == index) {
+            let title = self.tabs[index].shown_title();
+            self.announce(&format!("{title}, tab {} of {}, {}", at + 1, open.len(), SPACES[self.space as usize]));
         }
         if self.field_shown {
             self.show_field(false);
@@ -728,13 +893,59 @@ impl BrowserWindow {
         }
     }
 
+    /// The pages on screen and where: one, or a split pair.
+    fn panes(&self) -> Vec<(TabId, Rect)> {
+        let Some(on) = self.active_tab().map(|t| t.id) else { return Vec::new() };
+        let page = self.lay.page;
+        match self.split {
+            Some((a, b)) if on == a || on == b => {
+                let gap = self.px(metrics::CARD_GAP);
+                let half = ((page.w - gap) / 2.0).floor();
+                vec![(a, Rect::new(page.x, page.y, half, page.h)), (b, Rect::new(page.x + half + gap, page.y, page.w - half - gap, page.h))]
+            }
+            _ => vec![(on, page)],
+        }
+    }
+
+    /// Wakes whatever should be on screen and puts it there.
+    fn show_panes(&mut self) {
+        for (id, _) in self.panes() {
+            if let Some(t) = self.tab_mut(id) {
+                // A tab restored from last session wakes here.
+                t.asleep = false;
+            }
+            if engine::has(id) {
+                self.attach(id);
+            } else {
+                self.make_page(id);
+            }
+        }
+    }
+
+    fn switch_space(&mut self, space: u8) {
+        if space == self.space {
+            return;
+        }
+        let left = self.index_of(self.left_on[space as usize]).filter(|&i| self.tabs[i].space == space);
+        let there = left.or_else(|| self.tabs.iter().position(|t| t.space == space));
+        self.scroll = 0.0;
+        match there {
+            Some(i) => self.select_tab(i),
+            None => {
+                self.space = space;
+                self.new_tab();
+            }
+        }
+        self.say(SPACES[space as usize]);
+    }
+
     fn reopen_closed_tab(&mut self) {
         let mut closed = session::read_closed();
         let Some(last) = closed.pop() else { return };
         session::write_closed(&closed);
         let id = next_tab_id();
         let at = last.index.min(self.tabs.len());
-        self.tabs.insert(at, Tab { id, url: last.url, title: last.title, ..Default::default() });
+        self.tabs.insert(at, Tab { id, url: last.url, title: last.title, space: self.space, ..Default::default() });
         // The tab that was on screen moved along by one.
         if let Some(a) = self.active {
             if a >= at {
@@ -748,7 +959,7 @@ impl BrowserWindow {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id).cloned() else { return };
         let url = if tab.is_internal() { internal::url(&tab.internal) } else { tab.url.clone() };
         let host = address::host(&tab.url);
-        if engine::create(id, self.hwnd, &url, &host, tab.muted) {
+        if engine::create(id, self.hwnd, &url, &host, tab.muted, self.private) {
             self.attach(id);
         } else if engine::ready() {
             store::log(&format!("WebView2 could not make a page for {url}"));
@@ -764,7 +975,8 @@ impl BrowserWindow {
         if !engine::has(id) {
             return;
         }
-        if self.active_tab().map(|t| t.id) != Some(id) {
+        // A crashed page steps aside for the window's word on it.
+        if !self.panes().iter().any(|p| p.0 == id) || self.tabs.iter().any(|t| t.id == id && t.crashed) {
             engine::set_visible(id, false);
             return;
         }
@@ -773,13 +985,21 @@ impl BrowserWindow {
     }
 
     fn update_page_bounds(&self) {
-        let Some(tab) = self.active_tab() else { return };
-        if !engine::has(tab.id) {
-            return;
-        }
         let r = |x: &Rect| RECT { left: x.x as i32, top: x.y as i32, right: x.right() as i32, bottom: x.bottom() as i32 };
-        let page = r(&self.lay.page);
-        engine::set_bounds(tab.id, page, Vec::new(), self.px(metrics::CARD_RADIUS) as i32);
+        let mut holes = Vec::new();
+        if self.field_shown {
+            // The border is painted on the edge, half of it outside.
+            let hole = |x: Rect, radius: f64| (r(&Rect::new(x.x - 1.0, x.y - 1.0, x.w + 2.0, x.h + 2.0)), self.px(radius) as i32);
+            holes.push(hole(self.lay.field, metrics::FIELD_RADIUS));
+            if !self.suggestions.is_empty() {
+                holes.push(hole(self.suggestion_box(), metrics::CARD_RADIUS));
+            }
+        }
+        for (id, pane) in self.panes() {
+            if engine::has(id) {
+                engine::set_bounds(id, r(&pane), holes.clone(), self.px(metrics::CARD_RADIUS) as i32);
+            }
+        }
     }
 
     // ---- what a page says ----
@@ -806,12 +1026,25 @@ impl BrowserWindow {
         let editing = self.field_shown && self.field_focused;
         let is_active = self.active_tab().map(|t| t.id) == Some(id);
         let Some(tab) = self.tab_mut(id) else { return };
-        tab.url = url.to_string();
-        // A page the tab went to from one of the app's own pages is a page now.
-        tab.internal.clear();
-        tab.crashed = false;
-        if is_active && !editing && self.field_shown {
-            self.set_field(&address::editable(url), false);
+        // Back and Forward cross between the app's own pages and the web's.
+        if internal::is_internal(url) {
+            tab.internal = internal::path(url);
+            tab.title = internal::title(&tab.internal).into();
+            tab.url.clear();
+            tab.icon = None;
+        } else {
+            if tab.is_internal() {
+                tab.internal.clear();
+                tab.title.clear();
+            }
+            tab.url = url.to_string();
+        }
+        if is_active {
+            if !editing && self.field_shown {
+                self.set_field(&address::editable(url), false);
+            }
+            self.update_title();
+            self.check_kept();
         }
         self.redraw();
     }
@@ -821,8 +1054,16 @@ impl BrowserWindow {
         tab.loading = loading;
         tab.can_back = can_back;
         tab.can_forward = can_forward;
-        if loading {
-            tab.crashed = false;
+        if loading && std::mem::take(&mut tab.crashed) {
+            self.attach(id);
+        }
+        // The ring turns only while there is one, and only if things may move.
+        unsafe {
+            if self.tabs.iter().any(|t| t.loading) && animations() {
+                SetTimer(self.hwnd, SPIN_TIMER, 80, None);
+            } else {
+                KillTimer(self.hwnd, SPIN_TIMER);
+            }
         }
         self.redraw();
     }
@@ -830,7 +1071,9 @@ impl BrowserWindow {
     pub fn page_crashed(&mut self, id: TabId) {
         if let Some(tab) = self.tab_mut(id) {
             tab.crashed = true;
+            tab.loading = false;
         }
+        self.attach(id);
         self.redraw();
     }
 
@@ -856,7 +1099,6 @@ impl BrowserWindow {
             tab.internal.clear();
             tab.url = url.to_string();
             tab.title.clear();
-            tab.crashed = false;
             if engine::has(id) {
                 engine::navigate(id, url);
             } else {
@@ -891,9 +1133,6 @@ impl BrowserWindow {
         if tab.is_internal() {
             engine::load_internal(tab.id, &tab.internal);
         } else {
-            if let Some(t) = self.tab_mut(tab.id) {
-                t.crashed = false;
-            }
             engine::reload(tab.id);
         }
     }
@@ -924,6 +1163,7 @@ impl BrowserWindow {
             self.field_focused = true;
             self.caret_on = true;
             // The keys go to the window while the field is up.
+            engine::unfocus();
             unsafe {
                 SetFocus(self.hwnd);
                 SetTimer(self.hwnd, CARET_TIMER, 530, None);
@@ -931,6 +1171,7 @@ impl BrowserWindow {
             self.update_suggestions();
         } else {
             self.field_focused = false;
+            self.tab_search = false;
             self.suggestions.clear();
             self.picked = None;
             unsafe { KillTimer(self.hwnd, CARET_TIMER) };
@@ -947,15 +1188,35 @@ impl BrowserWindow {
 
     fn focus_field(&mut self) {
         self.show_field(true);
-        self.field_select_all = !self.field_text.is_empty();
+        (self.anchor, self.caret) = (0, self.field_text.len());
         self.redraw();
     }
 
     fn set_field(&mut self, text: &str, select_all: bool) {
         self.field_text = text.chars().collect();
         self.caret = self.field_text.len();
-        self.field_select_all = select_all && !self.field_text.is_empty();
+        self.anchor = if select_all { 0 } else { self.caret };
         self.field_scroll = 0.0;
+    }
+
+    /// What is selected, from and to; None when nothing is.
+    fn selection(&self) -> Option<(usize, usize)> {
+        (self.anchor != self.caret).then(|| (self.anchor.min(self.caret), self.anchor.max(self.caret)))
+    }
+
+    /// The caret moves, and the selection with it or not at all.
+    fn move_caret(&mut self, to: usize, select: bool) {
+        self.caret = to;
+        if !select {
+            self.anchor = to;
+        }
+        self.caret_on = true;
+        self.redraw();
+    }
+
+    fn caret_near(&self, x: f64) -> usize {
+        self.own_theme();
+        theme::caret_at(&self.field_text, theme::get().field, x - self.field_text_box().x + self.field_scroll)
     }
 
     fn field_string(&self) -> String {
@@ -970,13 +1231,11 @@ impl BrowserWindow {
         self.redraw();
     }
 
-    /// Takes away what is selected, if all of it is.
+    /// Takes away what is selected.
     fn replace_selection(&mut self) {
-        if self.field_select_all {
-            self.field_text.clear();
-            self.caret = 0;
-            self.field_select_all = false;
-            self.field_scroll = 0.0;
+        if let Some((from, to)) = self.selection() {
+            self.field_text.drain(from..to);
+            (self.caret, self.anchor) = (from, from);
         }
     }
 
@@ -986,6 +1245,7 @@ impl BrowserWindow {
             self.field_text.insert(self.caret, c);
             self.caret += 1;
         }
+        self.anchor = self.caret;
         self.edited();
     }
 
@@ -993,10 +1253,12 @@ impl BrowserWindow {
         self.suggestions.clear();
         self.picked = None;
         let text = self.field_string().trim().to_string();
-        if !text.is_empty() {
+        if self.tab_search {
+            self.suggestions = self.tabs_matching(&text);
+        } else if !text.is_empty() {
             self.suggestions = self.suggestions_for(&text);
         }
-        // The room the page leaves changes with the list.
+        // The hole in the page changes with the list.
         if self.field_shown {
             self.relayout();
         }
@@ -1010,7 +1272,10 @@ impl BrowserWindow {
         let mut out = Vec::new();
 
         // What Return would do, first: an address, or words for the engine.
-        if let Some(place) = address::url(text) {
+        let own = app::resolve_page(&low);
+        if let Some(page) = own {
+            out.push(Suggestion { title: internal::title(page).into(), detail: internal::url(page), url: internal::url(page), kind: Kind::Place });
+        } else if let Some(place) = address::url(text).map(|u| address::reachable(&u).unwrap_or(u)) {
             out.push(Suggestion { title: address::without_www(&address::pretty(&place)), detail: place.clone(), url: place.clone(), kind: Kind::Place });
             seen.insert(place.to_lowercase());
         } else {
@@ -1069,8 +1334,35 @@ impl BrowserWindow {
         out
     }
 
+    /// Open tabs whose title or address has the words; all of them for none.
+    fn tabs_matching(&self, text: &str) -> Vec<Suggestion> {
+        let low = text.to_lowercase();
+        self.tabs
+            .iter()
+            .filter(|t| t.shown_title().to_lowercase().contains(&low) || t.shown_url().to_lowercase().contains(&low))
+            .take(10)
+            .map(|t| Suggestion { title: t.shown_title(), detail: address::pretty(&t.shown_url()), url: format!("tab:{}", t.id), kind: Kind::Open })
+            .collect()
+    }
+
+    fn search_tabs(&mut self) {
+        self.show_field(true);
+        self.tab_search = true;
+        self.focus_field();
+        self.set_field("", false);
+        self.update_suggestions();
+        self.redraw();
+    }
+
     fn take_suggestion(&mut self, index: usize) {
         let Some(s) = self.suggestions.get(index).cloned() else { return };
+        if let Some(id) = s.url.strip_prefix("tab:").and_then(|id| id.parse().ok()) {
+            self.show_field(false);
+            if let Some(i) = self.index_of(id) {
+                self.select_tab(i);
+            }
+            return;
+        }
         // An open tab is gone to, not opened twice.
         if s.kind == Kind::Open {
             if let Some(i) = self.tabs.iter().position(|t| t.url == s.url) {
@@ -1085,6 +1377,11 @@ impl BrowserWindow {
     fn submit_field(&mut self) {
         if let Some(i) = self.picked {
             self.take_suggestion(i);
+            return;
+        }
+        if self.tab_search {
+            // Return takes the first; with none, the words stay to be mended.
+            self.take_suggestion(0);
             return;
         }
         let url = app::resolve(&self.field_string());
@@ -1139,10 +1436,60 @@ impl BrowserWindow {
         }
         let mut list = bookmarks::read();
         if bookmarks::contains(&list, &tab.url) {
-            return;
+            bookmarks::remove_url(&tab.url);
+            self.say("Bookmark removed");
+        } else {
+            list.push(Bookmark { title: tab.shown_title(), url: tab.url, ..Default::default() });
+            bookmarks::write(&list);
+            self.say("Bookmarked");
         }
-        list.push(Bookmark { title: tab.shown_title(), url: tab.url, ..Default::default() });
-        bookmarks::write(&list);
+        each(|w| w.bookmarks_changed());
+    }
+
+    /// Whether the page on screen is bookmarked, for the mark at the foot.
+    fn check_kept(&mut self) {
+        self.kept_page = self.active_tab().is_some_and(|t| !t.url.is_empty() && bookmarks::contains(&bookmarks::read(), &t.url));
+    }
+
+    fn bookmarks_changed(&mut self) {
+        self.check_kept();
+        self.reload_page("bookmarks");
+        self.redraw();
+    }
+
+    /// A word at the foot of the column, for a moment.
+    fn say(&mut self, text: &str) {
+        self.note = text.into();
+        self.announce(text);
+        unsafe { SetTimer(self.hwnd, NOTE_TIMER, 2500, None) };
+        self.redraw();
+    }
+
+    /// The tab at `from` takes the place of the one at `to`.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        let on = self.active_tab().map(|t| t.id);
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = on.and_then(|id| self.index_of(id));
+        self.relayout();
+    }
+
+    /// The tabs `index` is among: the pins, or the rows.
+    fn siblings(&self, index: usize) -> Vec<usize> {
+        if self.tabs[index].is_pinned() { self.pin_tabs() } else { self.row_tabs() }
+    }
+
+    /// Makes each open tab of one of the app's pages again, to show what changed.
+    pub fn reload_page(&mut self, page: &str) {
+        for t in self.tabs.iter().filter(|t| t.internal == page && engine::has(t.id)) {
+            engine::load_internal(t.id, page);
+        }
+    }
+
+    /// A box of the app's own, over this window.
+    fn tell(&self, text: &str, flags: u32) -> i32 {
+        let (text, title) = (wide(text), wide("Search"));
+        unsafe { MessageBoxW(self.hwnd, text.as_ptr(), title.as_ptr(), flags) }
     }
 
     /// A message from one of the app's own pages, sent through the bridge.
@@ -1150,12 +1497,22 @@ impl BrowserWindow {
         let low = action.to_lowercase();
         if low == "shield" {
             app::set_shield_on(!app::shield_on());
+        } else if low == "darken" {
+            app::set_darken_pages(!app::darken_pages());
         } else if low == "glass" {
             app::set_glass(!app::glass());
         } else if low == "roomy" {
             app::set_roomy_tabs(!app::roomy_tabs());
         } else if low == "confirm" {
             app::set_confirm_quit(!app::confirm_quit());
+        } else if low == "passwords" {
+            app::set_save_passwords(!app::save_passwords());
+        } else if low == "forget-passwords" {
+            let ask = "Forget every saved password?\n\nThis cannot be undone.";
+            if self.tell(ask, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) == IDOK && !engine::forget_passwords(from) {
+                self.tell("The saved passwords could not be removed.", MB_OK | MB_ICONWARNING);
+            }
+            return;
         } else if low == "showurl" {
             app::set_show_url(!app::show_url());
             if let Some(tab) = self.tabs.iter().find(|t| t.id == from) {
@@ -1172,10 +1529,99 @@ impl BrowserWindow {
             // Every window redraws itself, and its own pages, in the new look.
             app::set_appearance(look);
             return;
+        } else if let Some(name) = low.strip_prefix("tint:") {
+            app::set_tint(name);
+            return;
         } else if let Some(host) = low.strip_prefix("unpause:") {
             shield::pause(host, false);
+        } else if let Some(id) = low.strip_prefix("ext-remove:") {
+            if extensions::is_id(id) {
+                engine::remove_extension(id.to_string());
+            }
+            return;
+        } else if let Some(id) = low.strip_prefix("ext-add:") {
+            // Only the ones setup offers; Search still asks before adding.
+            if let Some((name, id, _)) = internal::PASSWORD_MANAGERS.iter().find(|m| m.1 == id) {
+                extensions::ask(self.hwnd, id.to_string(), name.to_string());
+            }
+            return;
+        } else if low == "default-browser" {
+            if store::register_browser() {
+                let (verb, page) = (wide("open"), wide("ms-settings:defaultapps?registeredAppUser=Search"));
+                unsafe { ShellExecuteW(self.hwnd, verb.as_ptr(), page.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+            } else {
+                self.tell("Windows would not take the registration.", MB_OK | MB_ICONWARNING);
+            }
+            return;
+        } else if low == "ext-store" {
+            self.add_tab("https://chromewebstore.google.com/", false);
+            return;
         } else if low == "clear-history" {
+            let mut count = 0;
+            history::each(|v| count = v.len());
+            let pages = if count == 1 { "the 1 page".into() } else { format!("all {count} pages") };
+            let ask = format!("Clear {pages} from your history?\n\nThis cannot be undone. Bookmarks and open tabs stay.");
+            if count == 0 || self.tell(&ask, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK {
+                return;
+            }
             history::clear();
+            each(|w| w.reload_page("history"));
+        } else if low.starts_with("forget:") {
+            // The page has taken the row out itself.
+            history::forget(&app::percent_decode(&action[7..]));
+            return;
+        } else if let Some(place) = low.strip_prefix("unmark:") {
+            bookmarks::remove(place);
+            each(|w| w.bookmarks_changed());
+            return;
+        } else if low.starts_with("rename:") {
+            if let Some((place, title)) = action[7..].split_once(':') {
+                bookmarks::rename(place, &app::percent_decode(title));
+                each(|w| w.bookmarks_changed());
+            }
+            return;
+        } else if low == "undo-bookmark" {
+            bookmarks::undo();
+            each(|w| w.bookmarks_changed());
+            return;
+        } else if let Some((vk, shift)) = low.strip_prefix("key:").and_then(|k| k.split_once(':')) {
+            // As if pressed with Ctrl, once this page's event is over.
+            if let (Ok(vk), Ok(shift)) = (vk.parse::<usize>(), shift.parse::<isize>()) {
+                unsafe { PostMessageW(self.hwnd, engine::SHORTCUT_MESSAGE, vk, 4 | (shift & 1)) };
+            }
+            return;
+        } else if let Some(at) = low.strip_prefix("import:") {
+            if let Some(source) = at.parse().ok().and_then(|i: usize| import::sources().into_iter().nth(i)) {
+                let said = import::run(&source);
+                each(|w| {
+                    w.bookmarks_changed();
+                    w.reload_page("history");
+                });
+                self.tell(&said, MB_OK | MB_ICONINFORMATION);
+            }
+            return;
+        } else if low == "clear-downloads" {
+            downloads::clear();
+        } else if let Some((what, id)) = low.split_once(':').filter(|(what, _)| what.starts_with("file-")) {
+            // The page names a download by its number, never by a path.
+            if let Some(d) = downloads::read().into_iter().find(|d| d.id.to_string() == id) {
+                if what == "file-again" {
+                    if d.url.starts_with("http") {
+                        engine::navigate(from, &d.url);
+                    }
+                    return;
+                }
+                let (file, with) = match what {
+                    "file-open" => (d.path, String::new()),
+                    _ => {
+                        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+                        (format!("{windows}\\explorer.exe"), format!("/select,\"{}\"", d.path))
+                    }
+                };
+                let (file, with) = (wide(&file), wide(&with));
+                unsafe { ShellExecuteW(self.hwnd, null_mut(), file.as_ptr(), with.as_ptr(), std::ptr::null(), SW_SHOWNORMAL) };
+            }
+            return;
         } else if low == "welcome-done" {
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == from) {
                 tab.internal = "newtab".into();
@@ -1217,6 +1663,7 @@ impl BrowserWindow {
                 if w as u32 != SIZE_MINIMIZED {
                     self.width = lo(l);
                     self.height = hi(l);
+                    self.reveal = true;
                     self.relayout();
                 }
                 0
@@ -1235,24 +1682,32 @@ impl BrowserWindow {
                 info.ptMinTrackSize.y = self.px(420.0) as i32;
                 0
             }
-            WM_NCCALCSIZE if w != 0 => {
-                // The whole window is client area. A maximised window has its
-                // frame taken off by Windows, so the work area is given back
-                // here or the window hangs off the screen.
-                if unsafe { IsZoomed(hwnd) } != 0 {
-                    unsafe {
-                        let params = &mut *(l as *mut NCCALCSIZE_PARAMS);
-                        let mut mi: MONITORINFO = std::mem::zeroed();
-                        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-                        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
-                        params.rgrc[0] = mi.rcWork;
+            // Maximised, the window is the work area and no more: a window over
+            // the whole screen reads as full screen to Windows, which then hides
+            // the taskbar. Set here, not in WM_GETMINMAXINFO, whose maximised
+            // size Windows rescales again on a monitor bigger than the main one.
+            WM_WINDOWPOSCHANGING if unsafe { IsZoomed(hwnd) } != 0 => {
+                let pos = unsafe { &mut *(l as *mut WINDOWPOS) };
+                if pos.flags & SWP_NOSIZE == 0 {
+                    let at = RECT { left: pos.x, top: pos.y, right: pos.x + pos.cx, bottom: pos.y + pos.cy };
+                    if let Some(r) = maximised_rect(unsafe { MonitorFromRect(&at, MONITOR_DEFAULTTONEAREST) }) {
+                        (pos.x, pos.y, pos.cx, pos.cy) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+                        pos.flags &= !SWP_NOMOVE;
                     }
                 }
                 0
             }
+            // The whole window is client area, maximised too.
+            WM_NCCALCSIZE if w != 0 => 0,
             WM_NCHITTEST => self.hit_test(lo(l), hi(l)),
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
+                // Windows sends this for much else too: the pages are only
+                // made again when light and dark changed over.
+                let was = self.dark;
                 self.apply_theme();
+                if self.dark != was {
+                    self.apply_theme_now();
+                }
                 0
             }
             WM_ACTIVATE => {
@@ -1268,17 +1723,65 @@ impl BrowserWindow {
                 self.mouse_move(lo(l) as f64, hi(l) as f64);
                 0
             }
-            WM_MOUSELEAVE => {
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
                 self.tracking = false;
                 if self.hot != Hot::None || self.hot_index.is_some() {
                     self.hot = Hot::None;
                     self.hot_index = None;
+                    self.move_tip();
                     self.redraw();
                 }
                 0
             }
+            // The band and the green light are Windows' to it: a caption, and
+            // a maximise button it can show its snap layouts from.
+            WM_NCMOUSEMOVE => {
+                let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
+                unsafe { TrackMouseEvent(&mut track) };
+                let mut p = POINT { x: lo(l), y: hi(l) };
+                unsafe { ScreenToClient(hwnd, &mut p) };
+                self.mouse_move(p.x as f64, p.y as f64);
+                unsafe { DefWindowProcW(hwnd, message, w, l) }
+            }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if w == HTMAXBUTTON as usize => 0,
+            WM_NCLBUTTONUP if w == HTMAXBUTTON as usize => {
+                unsafe { ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE }) };
+                0
+            }
+            WM_SETCURSOR if l & 0xFFFF == HTCLIENT as isize && matches!(self.hot, Hot::Edge | Hot::Field) => {
+                let shape = if self.hot == Hot::Edge { IDC_SIZEWE } else { IDC_IBEAM };
+                unsafe { SetCursor(LoadCursorW(null_mut(), shape)) };
+                1
+            }
+            WM_NOTIFY => {
+                let head = unsafe { &*(l as *const NMHDR) };
+                if head.hwndFrom == self.tip && head.code == TTN_GETDISPINFOW {
+                    self.tip_text = wide(&self.hot_text());
+                    unsafe { (*(l as *mut NMTTDISPINFOW)).lpszText = self.tip_text.as_mut_ptr() };
+                }
+                0
+            }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                self.mouse_down(lo(l) as f64, hi(l) as f64, 0);
+                let (x, y) = (lo(l) as f64, hi(l) as f64);
+                self.mouse_down(x, y, 0);
+                // Twice in the field takes the word there.
+                if message == WM_LBUTTONDBLCLK && self.drag == Drag::Field {
+                    let at = self.caret;
+                    self.anchor = word_edge(&self.field_text, at, true);
+                    self.move_caret(word_edge(&self.field_text, at, false), true);
+                    unsafe { ReleaseCapture() };
+                }
+                0
+            }
+            WM_LBUTTONUP => {
+                unsafe { ReleaseCapture() };
+                0
+            }
+            WM_CAPTURECHANGED => {
+                if self.drag == Drag::Edge {
+                    store::set_setting("sidebar.width", &self.column_width.to_string());
+                }
+                self.drag = Drag::None;
                 0
             }
             WM_MBUTTONDOWN => {
@@ -1305,7 +1808,12 @@ impl BrowserWindow {
             }
             WM_CHAR => {
                 if self.field_focused {
-                    if let Some(c) = char::from_u32(w as u32) {
+                    // An emoji comes as two halves, one message each.
+                    let unit = w as u16;
+                    let half = std::mem::take(&mut self.half);
+                    if (0xD800..0xDC00).contains(&unit) {
+                        self.half = unit;
+                    } else if let Some(Ok(c)) = char::decode_utf16([half, unit].into_iter().skip((half == 0) as usize)).next() {
                         if !c.is_control() {
                             self.insert(&c.to_string());
                         }
@@ -1319,10 +1827,35 @@ impl BrowserWindow {
                     // back where it was.
                     write_session();
                     engine::sleep_idle();
+                    // A middle click that opened nothing is not kept for the next link.
+                    engine::middle_clicked();
+                } else if w == NOTE_TIMER {
+                    unsafe { KillTimer(hwnd, NOTE_TIMER) };
+                    self.note.clear();
+                    self.redraw();
+                } else if w == SPIN_TIMER {
+                    self.spin = self.spin.wrapping_add(1);
+                    let r = self.lay.list;
+                    let r = RECT { left: r.x as i32, top: r.y as i32, right: r.right() as i32, bottom: r.bottom() as i32 };
+                    unsafe { InvalidateRect(hwnd, &r, 0) };
                 } else if w == CARET_TIMER {
                     self.caret_on = !self.caret_on;
                     if self.field_focused {
                         self.redraw();
+                    }
+                }
+                0
+            }
+            // A click into the page, which Windows tells the parent of, puts
+            // the field away, as Escape does.
+            WM_PARENTNOTIFY => {
+                if matches!(w as u32 & 0xFFFF, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN) {
+                    self.show_field(false);
+                    let (x, y) = (lo(l) as f64, hi(l) as f64);
+                    if let Some(i) = self.panes().iter().find(|p| p.1.contains(x, y)).and_then(|p| self.index_of(p.0)) {
+                        if self.active != Some(i) {
+                            self.select_tab(i);
+                        }
                     }
                 }
                 0
@@ -1333,9 +1866,55 @@ impl BrowserWindow {
                 self.key(w as u32, control, shift, alt);
                 0
             }
+            extensions::MESSAGE => {
+                match w {
+                    extensions::ASK => {
+                        if let Some((id, name)) = extensions::take_asked() {
+                            // Fetching it again would unpack over the folder the engine runs it from.
+                            let whose = |have: &str| store::setting(&format!("extension.{have}"));
+                            if engine::extensions().iter().any(|(have, _, _)| whose(have).as_deref() == Some(id.as_str())) {
+                                self.tell(&format!("\u{201c}{name}\u{201d} is already in Search."), MB_OK | MB_ICONINFORMATION);
+                                return 0;
+                            }
+                            let p = self.lay.page;
+                            let page = RECT { left: p.x as i32, top: p.y as i32, right: p.right() as i32, bottom: p.bottom() as i32 };
+                            extensions::prompt(hwnd, page, id, name);
+                        }
+                    }
+                    extensions::FETCHED => {
+                        // Every one handed on first: a box waits, and the window may close meanwhile.
+                        let mut failed = Vec::new();
+                        for (name, result) in extensions::take_fetched() {
+                            match result {
+                                Ok(folder) => engine::add_extension(&folder, name, hwnd),
+                                Err(e) => failed.push(format!("\u{201c}{name}\u{201d} could not be added: {e}")),
+                            }
+                        }
+                        if !failed.is_empty() {
+                            self.tell(&failed.join("\n"), MB_OK | MB_ICONWARNING);
+                        }
+                    }
+                    _ => {
+                        for text in extensions::take_notices() {
+                            self.tell(&text, MB_OK | MB_ICONINFORMATION);
+                        }
+                    }
+                }
+                0
+            }
             engine::POPUP_MESSAGE => {
-                if let Some((_, url)) = engine::take_popup(w as u64) {
-                    self.add_tab(&url, true);
+                if l == 1 {
+                    if let Some(i) = self.index_of(w as TabId) {
+                        self.close_tab(i);
+                    }
+                } else if let Some((from, url, popup)) = engine::take_popup(w as u64) {
+                    let id = self.add_tab(&url, popup.is_none());
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.opener = from;
+                    }
+                    if let Some(popup) = popup {
+                        engine::adopt(id, popup);
+                    }
                 }
                 0
             }
@@ -1401,15 +1980,13 @@ impl BrowserWindow {
             }
         }
         let (fx, fy) = (x as f64, y as f64);
-        // The column's right edge resizes the column.
-        let edge = self.lay.column.right();
-        if (fx - edge).abs() <= self.px(3.0) && fy > self.px(metrics::STRIP) {
-            return HTCLIENT as isize;
-        }
         // The band at the top, where there is nothing to press, drags the
         // window, as a title bar does; so does the column's own top.
         let strip = self.px(metrics::STRIP);
         if fy < strip {
+            if self.lay.caption.get(1).is_some_and(|r| r.contains(fx, fy)) {
+                return HTMAXBUTTON as isize;
+            }
             if self.lay.caption.iter().chain(&self.lay.doors).any(|r| r.contains(fx, fy)) {
                 return HTCLIENT as isize;
             }
@@ -1424,11 +2001,36 @@ impl BrowserWindow {
     // ---- geometry ----
 
     fn pin_tabs(&self) -> Vec<usize> {
-        (0..self.tabs.len()).filter(|&i| self.tabs[i].is_pinned()).collect()
+        (0..self.tabs.len()).filter(|&i| self.tabs[i].is_pinned() && self.tabs[i].space == self.space).collect()
+    }
+
+    /// This workspace's tabs as the column shows them: pins, then rows.
+    fn in_order(&self) -> Vec<usize> {
+        let mut all = self.pin_tabs();
+        all.extend(self.row_tabs());
+        all
+    }
+
+    /// Said aloud by a screen reader: the column and the field are drawn by
+    /// hand, so it cannot read them for itself.
+    fn announce(&self, text: &str) {
+        use windows::core::BSTR;
+        use windows::Win32::UI::Accessibility::*;
+        unsafe {
+            if let Ok(provider) = UiaHostProviderFromHwnd(windows::Win32::Foundation::HWND(self.hwnd)) {
+                let _ = UiaRaiseNotificationEvent(&provider, NotificationKind_ActionCompleted, NotificationProcessing_ImportantMostRecent, &BSTR::from(text), &BSTR::from("Search"));
+            }
+        }
+    }
+
+    fn announce_picked(&self) {
+        if let Some(s) = self.picked.and_then(|i| self.suggestions.get(i)) {
+            self.announce(&format!("{}, {}", s.title, s.detail));
+        }
     }
 
     fn row_tabs(&self) -> Vec<usize> {
-        (0..self.tabs.len()).filter(|&i| !self.tabs[i].is_pinned()).collect()
+        (0..self.tabs.len()).filter(|&i| !self.tabs[i].is_pinned() && self.tabs[i].space == self.space).collect()
     }
 
     fn layout(&mut self) {
@@ -1439,7 +2041,8 @@ impl BrowserWindow {
         }
         let (width, height) = (self.width as f64, self.height as f64);
         let strip = self.px(metrics::STRIP);
-        let column = self.px(self.column_width as f64);
+        // Whatever width was asked for, the page keeps room to be read in.
+        let column = self.px(self.column_width as f64).min(width - self.px(360.0)).max(self.px(metrics::SIDE_MIN as f64));
         lay.column = Rect::new(0.0, 0.0, column, height);
 
         // The page is a card, this far from the window's edges and the column.
@@ -1452,7 +2055,8 @@ impl BrowserWindow {
         let door_y = (strip - door) / 2.0;
         let doors_x = column - inset - door * 3.0;
         lay.doors = (0..3).map(|i| Rect::new(doors_x + door * i as f64, door_y, door, door)).collect();
-        lay.foot = (0..2).map(|i| Rect::new(inset + door * i as f64, height - inset - door, door, door)).collect();
+        let foot_y = height - inset - door;
+        lay.foot = [inset, inset + door, column - inset - door].map(|x| Rect::new(x, foot_y, door, door)).into();
 
         // Close, minimise and zoom: three lights at the top left of the column.
         // Each rectangle is the light and a little room around it to hit.
@@ -1469,24 +2073,33 @@ impl BrowserWindow {
             lay.address = Rect::new(inset, strip, column - inset * 2.0, self.px(30.0));
         }
         let pin_y = if app::show_url() { lay.address.bottom() + self.px(10.0) } else { strip + self.px(6.0) };
+        let across = ((column - inset * 2.0 + pin_gap) / (pin + pin_gap)).floor().max(1.0) as usize;
         for i in 0..self.pin_tabs().len() {
-            let x = inset + i as f64 * (pin + pin_gap);
-            if x + pin > column - inset {
-                break;
-            }
-            lay.pins.push(Rect::new(x, pin_y, pin, pin));
+            let at = |n: usize| n as f64 * (pin + pin_gap);
+            lay.pins.push(Rect::new(inset + at(i % across), pin_y + at(i / across), pin, pin));
         }
 
         // The rows, under the pins.
         let row_h = self.px(if app::roomy_tabs() { metrics::SIDE_ROW_ROOMY } else { metrics::SIDE_ROW });
         let row_gap = self.px(metrics::ROW_GAP);
-        let mut y = pin_y + if lay.pins.is_empty() { 0.0 } else { pin + self.px(10.0) };
-        for _ in self.row_tabs() {
-            lay.rows.push(Rect::new(inset, y, column - inset * 2.0, row_h));
-            y += row_h + row_gap;
+        let top = lay.pins.last().map_or(pin_y, |r| r.bottom() + self.px(10.0));
+        let step = row_h + row_gap;
+        let rows = self.row_tabs();
+        // More rows than there is room for scroll, between the pins and the
+        // row that opens a new page, which always has its place.
+        let all = step * rows.len() as f64;
+        let room = (foot_y - self.px(8.0) - row_h - top).max(row_h);
+        lay.list = Rect::new(inset, top, column - inset * 2.0, all.min(room));
+        lay.most = (all - room).max(0.0);
+        if std::mem::take(&mut self.reveal) {
+            if let Some(i) = rows.iter().position(|&i| Some(i) == self.active) {
+                let y = step * i as f64;
+                self.scroll = self.scroll.min(y).max(y + step - room);
+            }
         }
-        // The row that opens a new page, after the last one.
-        lay.new_tab = Rect::new(inset, y, column - inset * 2.0, row_h);
+        self.scroll = self.scroll.clamp(0.0, lay.most).round();
+        lay.rows = (0..rows.len()).map(|i| Rect::new(inset, top + step * i as f64 - self.scroll, column - inset * 2.0, row_h)).collect();
+        lay.new_tab = Rect::new(inset, lay.list.bottom(), column - inset * 2.0, row_h);
 
         // The field sits in the top band while it is open (Ctrl+L).
         let field_w = self.px(metrics::FIELD_WIDTH).min(width - column - self.px(80.0)).max(self.px(240.0));
@@ -1494,11 +2107,15 @@ impl BrowserWindow {
         lay.field = Rect::new(column + (width - column - field_w) / 2.0, (strip - field_h) / 2.0, field_w, field_h);
 
         self.lay = lay;
-        // While the field is open the page moves down under it and its
-        // suggestions, rather than being covered by them.
-        if self.field_shown {
-            self.lay.page.y = self.lay.page.y.max(self.field_area().bottom() + gap);
-        }
+    }
+
+    /// The row at a point, of those that show.
+    fn row_at(&self, x: f64, y: f64) -> Option<usize> {
+        self.lay.list.contains(x, y).then(|| self.lay.rows.iter().position(|r| r.contains(x, y))).flatten()
+    }
+
+    fn at_edge(&self, x: f64, y: f64) -> bool {
+        (x - self.lay.column.right()).abs() <= self.px(3.0) && y > self.px(metrics::STRIP)
     }
 
     fn suggestion_box(&self) -> Rect {
@@ -1507,45 +2124,12 @@ impl BrowserWindow {
         Rect::new(f.x, f.bottom() + self.px(6.0), f.w, row * self.suggestions.len() as f64 + self.px(12.0))
     }
 
-    /// The field, and the suggestions hanging under it, as one rectangle.
-    fn field_area(&self) -> Rect {
-        if self.suggestions.is_empty() {
-            self.lay.field
-        } else {
-            self.lay.field.union(&self.suggestion_box())
-        }
-    }
-
     // ---- painting ----
 
     fn paint_now(&mut self) {
         self.own_theme();
-        unsafe {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let dc = BeginPaint(self.hwnd, &mut ps);
-            // Drawn into a picture and handed over in one go, so nothing
-            // flickers as the column is repainted.
-            let (w, h) = (self.width.max(1), self.height.max(1));
-            // A 32-bit picture with alpha, so the glass can show through it.
-            let memory = CreateCompatibleDC(dc);
-            let mut info: BITMAPINFO = std::mem::zeroed();
-            info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = w;
-            info.bmiHeader.biHeight = -h;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            let mut bits = null_mut();
-            let bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            let old = SelectObject(memory, bitmap);
-            if let Some((g, _pixels)) = Gfx::over_pixels(bits.cast(), w, h) {
-                self.paint(&g);
-            }
-            BitBlt(dc, 0, 0, w, h, memory, 0, 0, SRCCOPY);
-            SelectObject(memory, old);
-            DeleteObject(bitmap);
-            DeleteDC(memory);
-            EndPaint(self.hwnd, &ps);
-        }
+        let hwnd = self.hwnd;
+        theme::paint_window(hwnd, self.width, self.height, |g| self.paint(g));
     }
 
     fn paint(&mut self, g: &Gfx) {
@@ -1573,9 +2157,11 @@ impl BrowserWindow {
         let t = theme::get();
         let p = t.palette;
         let radius = self.px(metrics::CARD_RADIUS);
-        g.round_rect(self.lay.page, radius, p.card);
         let frame = if app::glass() { Colour { a: 110, ..p.frame } } else { p.frame };
-        g.round_corners(self.lay.page, radius, frame);
+        for (_, pane) in self.panes() {
+            g.round_rect(pane, radius, p.card);
+            g.round_corners(pane, radius, frame);
+        }
 
         // A page that hasn't woken yet, or one that crashed, says so.
         let Some(tab) = self.active_tab() else { return };
@@ -1601,6 +2187,7 @@ impl BrowserWindow {
             g.round_rect(a, self.px(8.0), if self.hot == Hot::Field && !self.field_shown { p.field } else { p.hover });
             let text = match self.active_tab() {
                 Some(tab) if !tab.is_internal() => tab.shown_url(),
+                Some(tab) if tab.internal == "newtab" => "Search or enter address".into(),
                 Some(tab) => tab.shown_title(),
                 None => String::new(),
             };
@@ -1621,27 +2208,45 @@ impl BrowserWindow {
         }
 
         let rows = self.row_tabs();
+        let list = self.lay.list;
+        g.clip(list);
         for (i, r) in self.lay.rows.iter().enumerate() {
             let Some(&index) = rows.get(i) else { break };
+            if r.bottom() < list.y || r.y > list.bottom() {
+                continue;
+            }
             let over = self.hot == Hot::Row && self.hot_index == Some(i);
             self.paint_row(g, &self.tabs[index], *r, active == Some(index), over, over && self.hot_close);
         }
+        g.unclip();
+        // How much more there is, and where in it this is.
+        if self.lay.most > 0.0 {
+            let part = list.h / (list.h + self.lay.most);
+            let y = list.y + self.scroll * part;
+            g.round_rect(Rect::new(list.right() + self.px(3.0), y, self.px(3.0), list.h * part), self.px(1.5), p.faint);
+        }
 
         for (i, r) in self.lay.foot.iter().enumerate() {
-            let kind = [Hot::Home, Hot::Marks][i];
-            if self.hot == kind {
+            if self.hot == FOOT[i] {
                 g.round_rect(*r, self.px(6.0), p.hover);
             }
-            g.glyph([Glyph::Home, Glyph::Bookmark][i], *r, p.muted, self.px(1.2));
+            let kept = if self.kept_page { Glyph::BookmarkFull } else { Glyph::Bookmark };
+            g.glyph([Glyph::Home, kept, Glyph::Menu][i], *r, p.muted, self.px(1.2));
+        }
+        let place = if self.private { "Private" } else { SPACES[self.space as usize] };
+        let note = if self.note.is_empty() { place } else { &self.note };
+        if let ([_, marks, menu], false) = (&self.lay.foot[..], note.is_empty()) {
+            let r = Rect::new(marks.right() + self.px(4.0), marks.y, menu.x - marks.right() - self.px(8.0), marks.h);
+            g.text(note, t.small, p.ink, r, Align::Left, true);
         }
 
         let n = self.lay.new_tab;
         if self.hot == Hot::Plus {
             g.round_rect(n, self.px(7.0), p.hover);
         }
-        g.glyph(Glyph::Plus, Rect::new(n.x + self.px(4.0), n.y, self.px(16.0), n.h), p.faint, self.px(1.2));
+        g.glyph(Glyph::Plus, Rect::new(n.x + self.px(4.0), n.y, self.px(16.0), n.h), p.muted, self.px(1.2));
         let font = if app::roomy_tabs() { t.title_roomy } else { t.title };
-        g.text("New tab", font, p.faint, Rect::new(n.x + self.px(26.0), n.y, n.w - self.px(30.0), n.h), Align::Left, true);
+        g.text("New tab", font, p.muted, Rect::new(n.x + self.px(26.0), n.y, n.w - self.px(30.0), n.h), Align::Left, true);
     }
 
     /// The × at the right of a tab's row.
@@ -1655,6 +2260,9 @@ impl BrowserWindow {
         let p = t.palette;
         if live {
             g.round_rect(row, self.px(7.0), p.wash);
+            if p.contrast {
+                g.round_rect_stroke(Rect::new(row.x + 1.0, row.y + 1.0, row.w - 2.0, row.h - 2.0), self.px(7.0), p.ink, 1.0);
+            }
         } else if over {
             g.round_rect(row, self.px(7.0), p.hover);
         }
@@ -1663,22 +2271,25 @@ impl BrowserWindow {
         let close_room = row.right() - close.x + self.px(4.0);
         let speaker_room = close_room + if tab.muted { self.px(20.0) } else { 0.0 };
         let mut text_box = Rect::new(row.x + inset, row.y, row.w - inset - speaker_room, row.h);
-        // A page on its way has a dot before its title.
-        if tab.loading {
-            let d = self.px(5.0);
-            g.round_rect(Rect::new(text_box.x, row.y + (row.h - d) / 2.0, d, d), d / 2.0, p.muted);
-            text_box.x += d + self.px(6.0);
-            text_box.w -= d + self.px(6.0);
-        }
-        let ink = if live { p.ink } else if tab.asleep { p.faint } else { p.muted };
+        let ink = if live { p.ink } else { p.muted };
         let font = if app::roomy_tabs() { t.title_roomy } else { t.title };
-        // The site's icon before the title; until there is one, its letter.
+        // The site's icon before the title; until there is one, its letter;
+        // and while the page is on its way, a ring that turns.
         let size = self.px(16.0);
         let spot = Rect::new(text_box.x, row.y + (row.h - size) / 2.0, size, size);
-        if let Some(icon) = &tab.icon {
+        if tab.loading {
+            let ring = Rect::new(spot.x + 2.0, spot.y + 2.0, size - 4.0, size - 4.0);
+            g.arc(ring, 0.0, 360.0, p.faint, self.px(1.6));
+            g.arc(ring, (self.spin * 30 % 360) as f64 - 90.0, 100.0, p.ink, self.px(1.6));
+        } else if let Some(icon) = &tab.icon {
             g.image(icon, spot);
         } else {
-            g.round_rect(spot, self.px(4.0), p.hairline);
+            // Only an outline while the tab sleeps: there is no page in it yet.
+            if tab.asleep {
+                g.round_rect_stroke(Rect::new(spot.x + 0.5, spot.y + 0.5, size - 1.0, size - 1.0), self.px(4.0), p.faint, 1.0);
+            } else {
+                g.round_rect(spot, self.px(4.0), p.hairline);
+            }
             let letter: String = tab.shown_title().chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
             g.text(&letter, t.pin, p.muted, spot, Align::Centre, false);
         }
@@ -1693,7 +2304,8 @@ impl BrowserWindow {
             g.round_rect(close, self.px(5.0), p.field_stroke);
         }
         let (cx, cy, k) = (close.x + close.w / 2.0, close.y + close.h / 2.0, self.px(4.0));
-        let ink = if live || over_close { p.ink } else { p.muted };
+        // On every row, but quieter than the title until the pointer is there.
+        let ink = if live || over_close { p.ink } else if over || p.contrast { p.muted } else { Colour { a: 150, ..p.muted } };
         g.line(cx - k, cy - k, cx + k, cy + k, ink, self.px(1.2));
         g.line(cx + k, cy - k, cx - k, cy + k, ink, self.px(1.2));
     }
@@ -1757,31 +2369,31 @@ impl BrowserWindow {
         let t = theme::get();
         let p = t.palette;
         let f = self.lay.field;
-        // A soft shadow, then the field itself.
-        for i in (1..=5).rev() {
-            let i = i as f64;
-            g.round_rect(Rect::new(f.x - i, f.y - i + self.px(2.0), f.w + i * 2.0, f.h + i * 2.0), self.px(8.0) + i, Colour::grey_a(0.0, 7));
-        }
-        g.round_rect(f, self.px(8.0), p.popup);
+        g.round_rect(f, self.px(metrics::FIELD_RADIUS), p.popup);
         let stroke = if self.field_focused { p.muted } else { p.field_stroke };
-        g.round_rect_stroke(f, self.px(8.0), stroke, 1.0);
+        g.round_rect_stroke(f, self.px(metrics::FIELD_RADIUS), stroke, 1.0);
 
-        // A lock for https, a magnifier for words: the field says what Return
-        // will do before you press it.
+        // A lock for https, a globe for another address, a magnifier for
+        // words: the field says what Return will do before you press it.
         let text = self.field_string();
-        let secure = text.to_lowercase().starts_with("https://");
-        let icon = Rect::new(f.x + self.px(11.0), f.y, self.px(18.0), f.h);
-        g.glyph(if secure { Glyph::Lock } else { Glyph::Search }, icon, p.muted, self.px(1.2));
+        let glyph = match address::url(&text) {
+            Some(url) if url.to_lowercase().starts_with("https://") => Glyph::Lock,
+            Some(_) => Glyph::Globe,
+            None => Glyph::Search,
+        };
+        let size = self.px(18.0);
+        g.glyph(glyph, Rect::new(f.x + self.px(11.0), f.y + (f.h - size) / 2.0, size, size), p.muted, self.px(1.2));
 
         let tb = self.field_text_box();
         if text.is_empty() {
-            g.text("Search or enter address", t.field, p.faint, tb, Align::Left, false);
+            g.text("Search or enter address", t.field, p.muted, tb, Align::Left, false);
         }
         // The text scrolls so the caret is always in the box.
         let before: String = self.field_text[..self.caret.min(self.field_text.len())].iter().collect();
         let (caret_x, line_h) = g.measure(&before, t.field);
         let (full_w, _) = g.measure(&text, t.field);
-        if self.field_select_all {
+        let selected = self.selection();
+        if selected == Some((0, self.field_text.len())) {
             self.field_scroll = 0.0;
         } else if caret_x - self.field_scroll > tb.w - 2.0 {
             self.field_scroll = caret_x - tb.w + 2.0;
@@ -1792,11 +2404,13 @@ impl BrowserWindow {
 
         g.clip(tb);
         let y = tb.y + (tb.h - line_h) / 2.0;
-        if self.field_select_all && !text.is_empty() {
-            g.round_rect(Rect::new(tb.x - 2.0, y, full_w.min(tb.w) + 4.0, line_h), self.px(3.0), p.wash);
+        if let Some((from, to)) = selected {
+            let edge = |n: usize| g.measure(&self.field_text[..n].iter().collect::<String>(), t.field).0 - self.field_scroll;
+            let (from, to) = (edge(from), edge(to));
+            g.round_rect(Rect::new(tb.x + from, y, to - from, line_h), self.px(3.0), if p.contrast { p.wash } else { p.field_stroke });
         }
         g.text_at(&text, t.field, p.ink, tb.x - self.field_scroll, y);
-        if self.field_focused && self.caret_on && !self.field_select_all {
+        if self.field_focused && self.caret_on && selected.is_none() {
             let x = (tb.x + caret_x - self.field_scroll).floor() + 0.5;
             g.line(x, f.y + self.px(9.0), x, f.bottom() - self.px(9.0), p.ink, 1.0);
         }
@@ -1808,24 +2422,25 @@ impl BrowserWindow {
         let p = t.palette;
         let row_h = self.px(metrics::SUGGESTION_ROW);
         let b = self.suggestion_box();
-        for i in (1..=7).rev() {
-            let i = i as f64;
-            g.round_rect(Rect::new(b.x - i, b.y - i + self.px(3.0), b.w + i * 2.0, b.h + i * 2.0), self.px(metrics::CARD_RADIUS) + i, Colour::grey_a(0.0, 5));
-        }
         g.round_rect(b, self.px(metrics::CARD_RADIUS), p.popup);
-        g.round_rect_stroke(b, self.px(metrics::CARD_RADIUS), p.hairline, 1.0);
+        g.round_rect_stroke(b, self.px(metrics::CARD_RADIUS), p.muted, 1.0);
 
         for (i, s) in self.suggestions.iter().enumerate() {
             let row = Rect::new(b.x + self.px(6.0), b.y + self.px(6.0) + row_h * i as f64, b.w - self.px(12.0), row_h);
             if self.picked == Some(i) {
                 g.round_rect(row, self.px(7.0), p.wash);
+                if p.contrast {
+                    g.round_rect_stroke(row, self.px(7.0), p.ink, 1.0);
+                }
             }
-            let icon = Rect::new(row.x + self.px(8.0), row.y, self.px(18.0), row.h);
+            let size = self.px(18.0);
+            let icon = Rect::new(row.x + self.px(8.0), row.y + (row.h - size) / 2.0, size, size);
             let glyph = match s.kind {
                 Kind::Search => Glyph::Search,
                 Kind::Bookmark => Glyph::Star,
                 Kind::Open => Glyph::Forward,
-                Kind::Place | Kind::History => Glyph::Reload,
+                Kind::Place => Glyph::Globe,
+                Kind::History => Glyph::Clock,
             };
             g.glyph(glyph, icon, p.muted, self.px(1.1));
             let line = Rect::new(row.x + self.px(34.0), row.y + self.px(5.0), row.w - self.px(44.0), row.h / 2.0 - self.px(4.0));
@@ -1849,7 +2464,93 @@ impl BrowserWindow {
         Some((i >= 0.0 && (i as usize) < self.suggestions.len()).then_some(i as usize))
     }
 
+    /// The held button's work, wherever the pointer has gone.
+    fn dragging(&mut self, x: f64, y: f64) {
+        match self.drag {
+            Drag::Field => self.move_caret(self.caret_near(x), true),
+            Drag::Edge => {
+                self.column_width = ((x / self.scale) as i32).clamp(metrics::SIDE_MIN, metrics::SIDE_MAX);
+                self.relayout();
+            }
+            Drag::Tab(id) => {
+                let Some(from) = self.index_of(id) else { return };
+                let over = if self.tabs[from].is_pinned() { self.lay.pins.iter().position(|r| r.contains(x, y)) } else { self.row_at(x, y) };
+                if let Some(to) = over.and_then(|i| self.siblings(from).get(i).copied()).filter(|&to| to != from) {
+                    self.move_tab(from, to);
+                }
+            }
+            Drag::None => {}
+        }
+    }
+
+    fn tool(&self, r: Rect) -> TTTOOLINFOW {
+        TTTOOLINFOW {
+            cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
+            uFlags: TTF_SUBCLASS,
+            hwnd: self.hwnd,
+            uId: 1,
+            rect: RECT { left: r.x as i32, top: r.y as i32, right: r.right() as i32, bottom: r.bottom() as i32 },
+            lpszText: usize::MAX as *mut u16, // LPSTR_TEXTCALLBACKW: asked for when it is about to show
+            ..unsafe { std::mem::zeroed() }
+        }
+    }
+
+    /// The tooltip goes to what the pointer is on now.
+    fn move_tip(&self) {
+        let at = |list: &[Rect], i: usize| list.get(i).copied().unwrap_or_default();
+        let r = match self.hot {
+            Hot::Back => at(&self.lay.doors, 0),
+            Hot::Forward => at(&self.lay.doors, 1),
+            Hot::Reload => at(&self.lay.doors, 2),
+            Hot::Minimise => at(&self.lay.caption, 0),
+            Hot::Close => at(&self.lay.caption, 2),
+            Hot::Plus => self.lay.new_tab,
+            Hot::Field if !self.field_shown => self.lay.address,
+            Hot::Pin => at(&self.lay.pins, self.hot_index.unwrap_or(0)),
+            Hot::Row => {
+                let row = at(&self.lay.rows, self.hot_index.unwrap_or(0));
+                if self.hot_close { self.row_close(row) } else { row }
+            }
+            _ => FOOT.iter().position(|h| *h == self.hot).map(|i| at(&self.lay.foot, i)).unwrap_or_default(),
+        };
+        unsafe {
+            SendMessageW(self.tip, TTM_POP, 0, 0);
+            SendMessageW(self.tip, TTM_NEWTOOLRECTW, 0, &self.tool(r) as *const _ as LPARAM);
+        }
+    }
+
+    /// What the tooltip says about what the pointer is on.
+    fn hot_text(&self) -> String {
+        let about = |list: Vec<usize>| match list.get(self.hot_index.unwrap_or(0)).and_then(|&i| self.tabs.get(i)) {
+            Some(t) if t.is_internal() => t.shown_title(),
+            Some(t) => format!("{}\r\n{}", t.shown_title(), t.url),
+            None => String::new(),
+        };
+        match self.hot {
+            Hot::Back => "Back (Alt+Left)".into(),
+            Hot::Forward => "Forward (Alt+Right)".into(),
+            Hot::Reload if self.active_tab().is_some_and(|t| t.loading) => "Stop loading".into(),
+            Hot::Reload => "Reload (Ctrl+R)".into(),
+            Hot::Minimise => "Minimise".into(),
+            Hot::Close => "Close the window (Ctrl+Shift+W)".into(),
+            Hot::Plus => "New tab (Ctrl+T)".into(),
+            Hot::Home => "New Tab page".into(),
+            Hot::Marks if self.kept_page => "Bookmarks (Ctrl+Shift+B). This page is one".into(),
+            Hot::Marks => "Bookmarks (Ctrl+Shift+B)".into(),
+            Hot::Menu => "History, downloads, settings and more".into(),
+            Hot::Row if self.hot_close => "Close the tab".into(),
+            Hot::Row => about(self.row_tabs()),
+            Hot::Pin => about(self.pin_tabs()),
+            Hot::Field => self.active_tab().map(|t| t.shown_url()).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
     fn mouse_move(&mut self, x: f64, y: f64) {
+        if self.drag != Drag::None {
+            self.dragging(x, y);
+            return;
+        }
         let was = (self.hot, self.hot_index, self.hot_close);
         self.hot = Hot::None;
         self.hot_index = None;
@@ -1866,11 +2567,13 @@ impl BrowserWindow {
         } else if let Some(i) = self.lay.doors.iter().position(|r| r.contains(x, y)) {
             self.hot = [Hot::Back, Hot::Forward, Hot::Reload][i];
         } else if let Some(i) = self.lay.foot.iter().position(|r| r.contains(x, y)) {
-            self.hot = [Hot::Home, Hot::Marks][i];
+            self.hot = FOOT[i];
+        } else if self.at_edge(x, y) {
+            self.hot = Hot::Edge;
         } else if let Some(i) = self.lay.pins.iter().position(|r| r.contains(x, y)) {
             self.hot = Hot::Pin;
             self.hot_index = Some(i);
-        } else if let Some(i) = self.lay.rows.iter().position(|r| r.contains(x, y)) {
+        } else if let Some(i) = self.row_at(x, y) {
             self.hot = Hot::Row;
             self.hot_index = Some(i);
             self.hot_close = self.row_close(self.lay.rows[i]).contains(x, y);
@@ -1878,6 +2581,7 @@ impl BrowserWindow {
             self.hot = Hot::Plus;
         }
         if (self.hot, self.hot_index, self.hot_close) != was {
+            self.move_tip();
             self.redraw();
         }
     }
@@ -1896,11 +2600,17 @@ impl BrowserWindow {
         }
         if self.field_shown && self.lay.field.contains(x, y) {
             self.field_focused = true;
-            self.field_select_all = false;
-            self.caret = self.field_text.len();
-            self.caret_on = true;
+            engine::unfocus();
             unsafe { SetFocus(self.hwnd); SetTimer(self.hwnd, CARET_TIMER, 530, None) };
-            self.redraw();
+            if button == 0 {
+                let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+                self.move_caret(self.caret_near(x), shift);
+                self.hold(Drag::Field);
+            }
+            return;
+        }
+        if button == 0 && self.at_edge(x, y) {
+            self.hold(Drag::Edge);
             return;
         }
         if button == 0 {
@@ -1939,19 +2649,19 @@ impl BrowserWindow {
             if let Some(&index) = self.pin_tabs().get(i) {
                 match button {
                     2 => self.tab_menu(index, x, y),
-                    _ => self.select_tab(index),
+                    _ => self.pick_up(index),
                 }
             }
             return;
         }
-        if let Some(i) = self.lay.rows.iter().position(|r| r.contains(x, y)) {
+        if let Some(i) = self.row_at(x, y) {
             if let Some(&index) = self.row_tabs().get(i) {
                 let on_close = self.row_close(self.lay.rows[i]).contains(x, y);
                 match button {
                     0 if on_close => self.close_tab(index),
                     1 => self.close_tab(index),
                     2 => self.tab_menu(index, x, y),
-                    _ => self.select_tab(index),
+                    _ => self.pick_up(index),
                 }
             }
             return;
@@ -1961,7 +2671,11 @@ impl BrowserWindow {
             return;
         }
         if let (Some(i), 0) = (self.lay.foot.iter().position(|r| r.contains(x, y)), button) {
-            self.open_internal_page(["newtab", "bookmarks"][i]);
+            match FOOT[i] {
+                Hot::Home => self.open_internal_page("newtab"),
+                Hot::Marks => self.open_internal_page("bookmarks"),
+                _ => self.main_menu(),
+            }
             return;
         }
         // Anywhere else puts the field away, as Escape does.
@@ -1970,17 +2684,26 @@ impl BrowserWindow {
         }
     }
 
+    /// The button is held: what it moves follows the pointer until it is let go.
+    fn hold(&mut self, drag: Drag) {
+        unsafe { SetCapture(self.hwnd) };
+        self.drag = drag;
+    }
+
+    /// A tab pressed is shown, and can be dragged to another place.
+    fn pick_up(&mut self, index: usize) {
+        let id = self.tabs[index].id;
+        self.select_tab(index);
+        self.hold(Drag::Tab(id));
+    }
+
     fn wheel(&mut self, x: f64, y: f64, delta: i32) {
-        // Over the column, the wheel walks the tabs; over the page, the page
+        // Over the column, the wheel scrolls the tabs; over the page, the page
         // has it.
-        if !self.lay.column.contains(x, y) || self.tabs.is_empty() {
-            return;
-        }
-        let a = self.active.unwrap_or(0);
-        if delta > 0 && a > 0 {
-            self.select_tab(a - 1);
-        } else if delta < 0 && a + 1 < self.tabs.len() {
-            self.select_tab(a + 1);
+        if self.lay.column.contains(x, y) && self.lay.most > 0.0 {
+            self.scroll -= delta as f64 / WHEEL_DELTA as f64 * self.px(90.0);
+            self.relayout();
+            self.mouse_move(x, y);
         }
     }
 
@@ -1989,38 +2712,86 @@ impl BrowserWindow {
         self.focus_field();
     }
 
-    fn tab_menu(&mut self, index: usize, x: f64, y: f64) {
-        let Some(tab) = self.tabs.get(index).cloned() else { return };
-        let host = address::host(&tab.url);
-        let item = |menu: HMENU, id: usize, text: &str| {
-            let t = wide(text);
-            unsafe { AppendMenuW(menu, MF_STRING, id, t.as_ptr()) };
-        };
-        let picked = unsafe {
+    /// Windows' menu at a point, and the number of what was picked; 0 for
+    /// nothing. An item numbered 0 is a line between two groups.
+    fn menu(&self, items: &[(usize, &str)], x: f64, y: f64, place: TRACK_POPUP_MENU_FLAGS) -> i32 {
+        unsafe {
             let menu = CreatePopupMenu();
-            item(menu, 100, "Close Tab");
-            item(menu, 101, "Duplicate");
-            if !tab.is_internal() {
-                item(menu, 102, if tab.is_pinned() { "Unpin Tab" } else { "Pin Tab" });
-            }
-            item(menu, 104, if tab.muted { "Unmute Tab" } else { "Mute Tab" });
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            item(menu, 103, "Copy Address");
-            if !tab.is_internal() && !host.is_empty() && shield::enabled() {
-                let paused = shield::paused_on(&host);
-                item(menu, 105, if paused { "Turn Shield Back On Here" } else { "Turn Shield Off for This Site" });
+            for (id, text) in items {
+                let text = wide(text);
+                AppendMenuW(menu, if *id == 0 { MF_SEPARATOR } else { MF_STRING }, *id, text.as_ptr());
             }
             let mut at = POINT { x: x as i32, y: y as i32 };
             ClientToScreen(self.hwnd, &mut at);
-            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, self.hwnd, std::ptr::null());
+            let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | place, at.x, at.y, 0, self.hwnd, std::ptr::null());
             DestroyMenu(menu);
             picked
-        };
+        }
+    }
+
+    /// Everything a page can be asked for that has no button of its own. Each
+    /// is its key, pressed: 0x100 for Shift.
+    fn main_menu(&mut self) {
+        let can_mark = self.active_tab().is_some_and(|t| !t.is_internal() && !t.url.is_empty());
+        let mut items = vec![(0x4E, "New Window\tCtrl+N"), (0x14E, "New Private Window\tCtrl+Shift+N"), (0x154, "Reopen Closed Tab\tCtrl+Shift+T"), (0x131, "Home Workspace\tCtrl+Shift+1"), (0x132, "School Workspace\tCtrl+Shift+2"), (0x133, "Work Workspace\tCtrl+Shift+3"), (0x14B, "Search Tabs\tCtrl+Shift+K"), (VK_F9 as usize, "Reader View\tF9"), (0, "")];
+        if can_mark {
+            items.push((0x44, if self.kept_page { "Remove Bookmark\tCtrl+D" } else { "Bookmark This Page\tCtrl+D" }));
+        }
+        items.extend([
+            (0x142, "Bookmarks\tCtrl+Shift+B"),
+            (0x48, "History\tCtrl+H"),
+            (0x4A, "Downloads\tCtrl+J"),
+            (0, ""),
+            (VK_OEM_COMMA as usize, "Settings\tCtrl+,"),
+            (0x51, "Quit\tCtrl+Q"),
+        ]);
+        let Some(r) = self.lay.foot.last().copied() else { return };
+        let picked = self.menu(&items, r.x, r.y - self.px(4.0), TPM_BOTTOMALIGN) as u32;
+        if picked != 0 {
+            self.key(picked & 0xFF, true, picked & 0x100 != 0, false);
+        }
+    }
+
+    fn tab_menu(&mut self, index: usize, x: f64, y: f64) {
+        let Some(tab) = self.tabs.get(index).cloned() else { return };
+        let host = address::host(&tab.url);
+        let mut items = vec![(100, "Close Tab"), (101, "Duplicate")];
+        if !tab.is_internal() {
+            items.push((102, if tab.is_pinned() { "Unpin Tab" } else { "Pin Tab" }));
+        }
+        items.extend([(104, if tab.muted { "Unmute Tab" } else { "Mute Tab" }), (0, ""), (103, "Copy Address")]);
+        if !tab.is_internal() && !host.is_empty() && shield::enabled() {
+            items.push((105, if shield::paused_on(&host) { "Block Ads Here Again" } else { "Stop Blocking Ads on This Site" }));
+        }
+        if self.split.is_some_and(|(a, b)| a == tab.id || b == tab.id) {
+            items.push((107, "End Split View"));
+        } else if self.active != Some(index) {
+            items.push((106, "Show Beside This Tab"));
+        }
+        let picked = self.menu(&items, x, y, 0);
         // The menu ran its own loop; the tab may have moved or gone meanwhile.
         let Some(index) = self.index_of(tab.id) else { return };
         match picked {
             100 => self.close_tab(index),
             101 => self.duplicate(index),
+            106 => {
+                if let Some(on) = self.active_tab().map(|t| t.id) {
+                    self.split = Some((on, tab.id));
+                    self.relayout();
+                    self.show_panes();
+                    self.relayout();
+                }
+            }
+            107 => {
+                for (id, _) in self.panes() {
+                    if engine::has(id) && self.active_tab().is_some_and(|t| t.id != id) {
+                        engine::set_visible(id, false);
+                    }
+                }
+                self.split = None;
+                self.show_panes();
+                self.relayout();
+            }
             102 => self.toggle_pin(index),
             103 => copy_text(self.hwnd, &tab.shown_url()),
             104 => self.toggle_mute(index),
@@ -2037,12 +2808,13 @@ impl BrowserWindow {
     // ---- the keys ----
 
     fn key(&mut self, vk: u32, control: bool, shift: bool, alt: bool) -> bool {
-        if self.field_focused && self.field_key(vk, control) {
+        if self.field_focused && !alt && self.field_key(vk, control, shift) {
             return true;
         }
         let vk16 = vk as u16;
         if control && !alt {
-            let count = self.tabs.len();
+            let shown = self.in_order();
+            let count = shown.len();
             let a = self.active.unwrap_or(0);
             match vk16 {
                 0x54 /* T */ => {
@@ -2051,6 +2823,10 @@ impl BrowserWindow {
                     } else {
                         self.new_tab();
                     }
+                    return true;
+                }
+                0x4B /* K */ if shift => {
+                    self.search_tabs();
                     return true;
                 }
                 0x57 /* W */ => {
@@ -2089,9 +2865,27 @@ impl BrowserWindow {
                     self.open_internal_page("settings");
                     return true;
                 }
+                // With Shift, the tab moves instead.
+                VK_PRIOR | VK_NEXT if shift => {
+                    if self.active.is_some() {
+                        let near = self.siblings(a);
+                        let at = near.iter().position(|&i| i == a).unwrap_or(0);
+                        let to = if vk16 == VK_PRIOR { at.checked_sub(1) } else { Some(at + 1) };
+                        if let Some(&to) = to.and_then(|i| near.get(i)) {
+                            self.reveal = true;
+                            self.move_tab(a, to);
+                        }
+                    }
+                    return true;
+                }
                 VK_TAB | VK_PRIOR | VK_NEXT if count > 0 => {
                     let back = vk16 == VK_PRIOR || (vk16 == VK_TAB && shift);
-                    self.select_tab(if back { (a + count - 1) % count } else { (a + 1) % count });
+                    let at = shown.iter().position(|&i| i == a).unwrap_or(0);
+                    self.select_tab(shown[if back { (at + count - 1) % count } else { (at + 1) % count }]);
+                    return true;
+                }
+                0x4E /* N */ if shift => {
+                    open_as(false, true);
                     return true;
                 }
                 0x4E /* N */ => {
@@ -2103,11 +2897,15 @@ impl BrowserWindow {
                     quit(true);
                     return true;
                 }
+                0x31..=0x33 if shift => {
+                    self.switch_space((vk16 - 0x31) as u8);
+                    return true;
+                }
                 0x31..=0x39 => {
                     // Ctrl+9 is always the last tab, as in other browsers.
                     let index = if vk16 == 0x39 { count.saturating_sub(1) } else { (vk16 - 0x31) as usize };
                     if index < count {
-                        self.select_tab(index);
+                        self.select_tab(shown[index]);
                     }
                     return true;
                 }
@@ -2120,6 +2918,12 @@ impl BrowserWindow {
         }
         if alt && !control && vk16 == VK_RIGHT {
             self.go_forward();
+            return true;
+        }
+        if vk16 == VK_F9 {
+            if let Some(t) = self.active_tab().filter(|t| !t.is_internal()) {
+                engine::reader(t.id);
+            }
             return true;
         }
         if vk16 == VK_F5 {
@@ -2138,7 +2942,7 @@ impl BrowserWindow {
     }
 
     /// The keys a field takes, while it is up.
-    fn field_key(&mut self, vk: u32, control: bool) -> bool {
+    fn field_key(&mut self, vk: u32, control: bool, shift: bool) -> bool {
         let len = self.field_text.len();
         match vk as u16 {
             VK_ESCAPE => {
@@ -2151,88 +2955,49 @@ impl BrowserWindow {
                 }
             }
             VK_RETURN => self.submit_field(),
-            VK_BACK => {
-                if self.field_select_all {
-                    self.replace_selection();
-                } else if control {
-                    // A word at a time.
-                    let mut at = self.caret;
-                    while at > 0 && self.field_text[at - 1].is_whitespace() {
-                        at -= 1;
-                    }
-                    while at > 0 && !self.field_text[at - 1].is_whitespace() && !"/.?&=#".contains(self.field_text[at - 1]) {
-                        at -= 1;
-                    }
-                    if at == self.caret && at > 0 {
-                        at -= 1;
-                    }
-                    self.field_text.drain(at..self.caret);
-                    self.caret = at;
-                } else if self.caret > 0 {
-                    self.caret -= 1;
-                    self.field_text.remove(self.caret);
+            // With Ctrl, a word at a time; with Shift, the arrows select.
+            VK_BACK | VK_DELETE => {
+                if self.selection().is_none() {
+                    self.anchor = self.beside(vk as u16 == VK_BACK, control);
                 }
+                self.replace_selection();
                 self.edited();
             }
-            VK_DELETE => {
-                if self.field_select_all {
-                    self.replace_selection();
-                } else if self.caret < len {
-                    self.field_text.remove(self.caret);
-                }
-                self.edited();
+            VK_LEFT | VK_RIGHT => {
+                let back = vk as u16 == VK_LEFT;
+                let to = match self.selection() {
+                    Some((from, to)) if !shift && !control => if back { from } else { to },
+                    _ => self.beside(back, control),
+                };
+                self.move_caret(to, shift);
             }
-            VK_LEFT => {
-                if self.field_select_all {
-                    self.field_select_all = false;
-                    self.caret = 0;
-                } else if self.caret > 0 {
-                    self.caret -= 1;
-                }
-                self.caret_on = true;
-                self.redraw();
-            }
-            VK_RIGHT => {
-                if self.field_select_all {
-                    self.field_select_all = false;
-                    self.caret = len;
-                } else if self.caret < len {
-                    self.caret += 1;
-                }
-                self.caret_on = true;
-                self.redraw();
-            }
-            VK_HOME => {
-                self.caret = 0;
-                self.field_select_all = false;
-                self.redraw();
-            }
-            VK_END => {
-                self.caret = len;
-                self.field_select_all = false;
-                self.redraw();
-            }
+            VK_HOME => self.move_caret(0, shift),
+            VK_END => self.move_caret(len, shift),
             VK_DOWN => {
                 if !self.suggestions.is_empty() {
                     self.picked = Some(self.picked.map_or(0, |p| (p + 1).min(self.suggestions.len() - 1)));
+                    self.announce_picked();
                     self.redraw();
                 }
             }
             VK_UP => {
                 if let Some(p) = self.picked {
                     self.picked = p.checked_sub(1);
+                    self.announce_picked();
                     self.redraw();
                 }
             }
             0x41 /* A */ if control => {
-                self.field_select_all = !self.field_text.is_empty();
+                (self.anchor, self.caret) = (0, len);
                 self.redraw();
             }
             0x43 /* C */ | 0x58 /* X */ if control => {
-                copy_text(self.hwnd, &self.field_string());
-                if vk == 0x58 && self.field_select_all {
-                    self.replace_selection();
-                    self.edited();
+                if let Some((from, to)) = self.selection() {
+                    copy_text(self.hwnd, &self.field_text[from..to].iter().collect::<String>());
+                    if vk == 0x58 {
+                        self.replace_selection();
+                        self.edited();
+                    }
                 }
             }
             0x56 /* V */ if control => {
@@ -2243,6 +3008,33 @@ impl BrowserWindow {
             _ => return false,
         }
         true
+    }
+
+    /// The place one letter from the caret, or one word.
+    fn beside(&self, back: bool, word: bool) -> usize {
+        if word {
+            word_edge(&self.field_text, self.caret, back)
+        } else if back {
+            self.caret.saturating_sub(1)
+        } else {
+            (self.caret + 1).min(self.field_text.len())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_in_an_address() {
+        let text: Vec<char> = "a.com/one two".chars().collect();
+        assert_eq!(word_edge(&text, 13, true), 10);
+        assert_eq!(word_edge(&text, 10, true), 6);
+        assert_eq!(word_edge(&text, 6, true), 5);
+        assert_eq!(word_edge(&text, 6, false), 9);
+        assert_eq!(word_edge(&text, 9, false), 13);
+        assert_eq!((word_edge(&text, 0, true), word_edge(&text, 13, false)), (0, 13));
     }
 }
 

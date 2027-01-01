@@ -46,7 +46,7 @@ pub fn looks_like_host(host: &str) -> bool {
     }
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() == 4
-        && labels.iter().all(|n| all_digits(n) && n.len() <= 3 && n.parse::<u32>().map_or(false, |v| v <= 255))
+        && labels.iter().all(|n| all_digits(n) && n.len() <= 3 && n.parse::<u32>().is_ok_and(|v| v <= 255))
     {
         return true;
     }
@@ -163,7 +163,7 @@ pub fn editable(page: &str) -> String {
 
 /// An address as a row shows it: without a leading www.
 pub fn without_www(a: &str) -> String {
-    if a.len() > 4 && a[..4].eq_ignore_ascii_case("www.") {
+    if a.len() > 4 && a.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("www.")) {
         a[4..].to_string()
     } else {
         a.to_string()
@@ -250,6 +250,8 @@ mod tests {
         assert_eq!(editable("https://example.com/a?b"), "example.com/a?b");
         assert_eq!(editable("http://example.com/"), "http://example.com/");
         assert_eq!(pretty("https://www.example.com/"), "example.com");
+        assert_eq!(without_www("日本.jp"), "日本.jp");
+        assert_eq!(without_www("WWW.a.com"), "a.com");
         assert_eq!(host("https://user@Example.com:8080/x"), "example.com");
         assert_eq!(reachable("http://0.0.0.0:5173/").as_deref(), Some("http://localhost:5173/"));
     }

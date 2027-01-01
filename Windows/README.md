@@ -3,7 +3,7 @@
 A small, fast, quiet web browser: a column of tabs down the left, the page as a
 card beside it, and one field for an address or a few words. It is Rust with
 Win32 and GDI+ for the app, and WebView2 — the Chromium engine Windows already
-carries — for pages. The whole app is one exe of about 460 KB.
+carries — for pages. The whole app is one exe of about 720 KB.
 
 ## Build
 
@@ -51,14 +51,26 @@ now stay awake for five minutes, so expect more memory right after browsing.
   else `https`. Suggestions come from your history, bookmarks and open tabs,
   and nothing leaves the machine until you press Return.
 - **Tabs that stay out of the way.** A column of rows, each the page's own
-  title. Pinned pages shrink to a letter at the top. Tabs from your last
-  session come back instantly and cost nothing until you pick them.
+  title. Pinned pages shrink to a letter at the top. Drag a tab to move it, drag
+  the column's edge to widen it, and turn the wheel to scroll a long list. Tabs
+  from your last session come back instantly and cost nothing until you pick
+  them.
+- **A menu at the foot of the column.** The three dots hold History, Downloads,
+  Settings and the rest, so nothing needs a shortcut to be found.
 - **Shield**, the ad and tracker blocker, on by default: requests to 46 known
   ad and tracker hosts are answered with 403 before they leave the browser, a
   stylesheet hides the empty boxes ads leave behind, and YouTube's ad schedule
   is taken out of the player's own data. Off per site from Settings.
+- **Setup.** A new copy opens `search://setup`: look, search engine, import,
+  a password manager and the default browser, a step each.
 - **The app's own pages.** New Tab, Settings, History, Bookmarks and Downloads
-  are pages in a tab, drawn in the app's own colours.
+  are pages in a tab, drawn in the app's own colours. New Tab starts with the
+  sites you visit most. History can be searched, and one page removed from it.
+  Bookmarks can be renamed, removed and brought back.
+- **Its own error pages.** A page that will not open says why in plain words,
+  with a button to try again.
+- **Import from Chrome, Edge and Helium.** Bookmarks and history, per profile,
+  from Settings or the setup page. The other browser's files are only read.
 - **Your data stays on this PC.** History, bookmarks, the session, closed tabs
   and paused sites are JSON files in `%LOCALAPPDATA%\Search`; settings live in
   `HKCU\Software\Search`.
@@ -72,9 +84,11 @@ now stay awake for five minutes, so expect more memory right after browsing.
 | `Ctrl+W` / `Ctrl+Shift+W` | close the tab / the window |
 | `Ctrl+Tab`, `Ctrl+PageDown` | the next tab (`Shift` for the one before) |
 | `Ctrl+1`–`9` | a tab by its place |
+| `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` | move the tab up / down |
 | `Ctrl+R`, `F5` | reload |
 | `Alt+←` / `Alt+→` | back / forward |
-| `Ctrl+D` | bookmark this page |
+| `Ctrl+D` | bookmark this page, or take the bookmark away |
+| `Ctrl+Shift+B` | Bookmarks |
 | `Ctrl+H` / `Ctrl+J` / `Ctrl+,` | History / Downloads / Settings |
 | `Ctrl+N` / `Ctrl+Shift+N` | a new window |
 | `Ctrl+Q` | quit |
@@ -90,31 +104,49 @@ now stay awake for five minutes, so expect more memory right after browsing.
 | The search engines and the settings | `src/app.rs` |
 | History, bookmarks, the session, closed tabs | `src/data.rs` |
 | The app's own pages | `src/internal.rs` |
+| Extensions from the Chrome Web Store | `src/extensions.rs` |
+| Bookmarks and history from other browsers | `src/import.rs` |
 | Shield's hosts, selectors and YouTube scripts | `src/shield.rs` |
 | The window: tabs, the field, layout, drawing, the pointer and the keys | `src/window.rs` |
 | WebView2: the environment, `search://`, Shield's hook, the events | `src/engine.rs` |
 | The folder, the files, the settings | `src/store.rs` |
 | UTF-16 strings for Win32 | `src/wide.rs` |
 | The icon, version and manifest | `res/` |
-| The icon, drawn from the logomark's own path | `make-icon.py` |
+| The icon, a magnifying glass | `make-icon.py` |
 
-## Two things Windows makes different
+## Three things Windows makes different
 
-- **The address field steps the page down.** WebView2's page is a child
-  window that Windows composites above everything the app window paints, so while the
-  field is up, the page is laid out below it and comes back when the field
-  closes. The field and its
-  suggestions are drawn by the window itself.
+- **The address field is cut out of the page.** WebView2's page is a child
+  window that Windows composites above everything the app window paints, so
+  while the field is up, its shape is taken out of the page's window region and
+  the window draws the field and suggestions there. The page does not move.
 - **No caption.** `WM_NCCALCSIZE` takes the title bar away, the band the app
-  paints is the drag area, and minimise, maximise and close are drawn at the
-  top right as Windows draws them.
-- **Text is grayscale on the window's own pass.** ClearType writes no alpha,
-  and the window paints into a 32-bit section and hands it over in one go.
+  paints is the drag area, and close, minimise and maximise are drawn as
+  three lights at the top left.
+- **Text is ClearType, grayscale under Glass.** ClearType writes no alpha, so
+  a see-through window cannot use it.
+
+## Also in
+
+- **Private window** (`Ctrl+Shift+N`): no history, session, closed tabs or
+  download list; cookies go when it closes.
+- **Tab search** (`Ctrl+Shift+K`) and **reader view** (`F9`).
+- **Workspaces** Home, School and Work (`Ctrl+Shift+1` to `3`).
+- **Split view**: right-click a tab, Show Beside This Tab. Not kept across
+  restarts.
+- **Passwords** are saved only if you turn it on in Settings, Privacy.
+- **Color** in Settings, Appearance.
+
+## Install
+
+After `build.bat`, run `powershell -ExecutionPolicy Bypass -File install.ps1`.
+Add `-Uninstall` to remove it.
 
 ## Not here yet
 
-Downloads (the page lists them, nothing starts them), private tabs, the
-bookmarks bar, reader mode, split view and extensions.
+The bookmarks bar, automatic updates, and full screen-reader support: tab
+changes and suggestions are spoken, but the tabs and address field cannot be
+browsed.
 
 ## Files
 
@@ -123,13 +155,15 @@ Windows/
   Cargo.toml         the crate: webview2-com, windows-sys, serde
   build.rs           embeds res/Search.rc
   build.bat          cargo build, then stage build\
-  make-icon.py       draw res/search.ico from the logomark's path
+  make-icon.py       draw res/search.ico, the magnifying glass
   res/               search.ico, Search.rc, Search.manifest
   src/main.rs        the entry point and the message loop
   src/address.rs     what a typed address means
   src/app.rs         the engines and the settings
   src/data.rs        history, bookmarks, the session, closed tabs
   src/engine.rs      WebView2
+  src/extensions.rs  extensions from the Chrome Web Store
+  src/import.rs      bookmarks and history from Chrome, Edge and Helium
   src/internal.rs    the app's own pages
   src/shield.rs      the block lists, the slots, the YouTube scripts
   src/store.rs       the folder, the files, the settings
